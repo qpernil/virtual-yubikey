@@ -1,4 +1,4 @@
-use software_key_core::state_persistence::PersistenceMode;
+use durable_state::PersistenceMode;
 use std::io;
 use virtual_yubikey_core::storage::DEFAULT_PERSISTENCE_MODE;
 

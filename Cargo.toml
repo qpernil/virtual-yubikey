@@ -20,7 +20,8 @@ worker-harness = ["usb-gadget-worker-io/simulated"]
 
 [dependencies]
 libc = "0.2.191"
-software-key-core = { path = "../software-key-core", features = ["state-persistence"] }
+durable-state = { path = "../software-key-core/crates/durable-state" }
+software-key-core = { path = "../software-key-core" }
 virtual-yubikey-core = { path = "crates/virtual-yubikey-core" }
 
 [target.'cfg(unix)'.dependencies]

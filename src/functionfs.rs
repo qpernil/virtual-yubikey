@@ -8,7 +8,7 @@ use crate::worker_protocol::{
     Channel, Kind, RUNTIME_DIRECTORY_ENV, Record, STATE_DIRECTORY_ENV, validate_initial_resources,
 };
 #[cfg(unix)]
-use software_key_core::state_persistence::{MutationReceipt, PersistenceMode};
+use durable_state::{MutationReceipt, PersistenceMode};
 #[cfg(unix)]
 use std::env;
 #[cfg(unix)]

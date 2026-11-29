@@ -3,7 +3,7 @@
 //! A directory and serial identify one device. All runtimes use the same files,
 //! exclusive lock and durable writer; transport/session state is never stored.
 use crate::{DeviceProfile, FidoAuthenticator, FidoConfiguration, VirtualYubiKey};
-use software_key_core::state_persistence::{
+use durable_state::{
     MutationReceipt, PersistenceMode, StateLock, StatePersistence, StatePersistenceHandle,
     replace_file_atomically,
 };

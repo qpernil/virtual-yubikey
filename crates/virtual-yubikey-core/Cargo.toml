@@ -20,7 +20,7 @@ x509-cert = { version = "0.3.1", default-features = false, features = ["builder"
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
-software-key-core = { path = "../../../software-key-core", features = ["state-persistence"] }
+durable-state = { path = "../../../software-key-core/crates/durable-state" }
 
 [dev-dependencies]
 ed25519-dalek = "3.0.0"

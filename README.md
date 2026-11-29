@@ -563,7 +563,7 @@ Before reading or creating records, the core exclusively locks
 the final writer shutdown. Missing files are initialized from factory state;
 invalid existing files fail startup and are never silently replaced. One shared
 writer batches dirty applets for up to 500 ms and atomically replaces only their
-mode-`0600` files, using `software-key-core/state-persistence`. USB ejection and
+mode-`0600` files, using [`durable-state`](https://github.com/qpernil/software-key-core/tree/main/crates/durable-state). USB ejection and
 shutdown flush pending writes. `--persistence immediate` synchronizes changes
 before responses are sent; FIDO signature counters, PIN changes/retries, reset,
 U2F wrapping-key creation, OATH mutations, and Management configuration writes force a flush

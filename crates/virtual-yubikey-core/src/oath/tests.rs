@@ -521,7 +521,7 @@ fn shared_disk_storage_restores_oath_and_keeps_other_applets_unchanged() {
     );
     assert_eq!(set_code(&mut d, &[1; 16]).status, 0x9000);
     assert_eq!(d.take_persistent_applets(), vec![PersistentApplet::Oath]);
-    software_key_core::state_persistence::replace_file_atomically(
+    durable_state::replace_file_atomically(
         &storage.path(PersistentApplet::Oath),
         &d.oath_persistent_state().unwrap(),
     )

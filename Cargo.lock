@@ -423,6 +423,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-state"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1375,7 +1382,6 @@ dependencies = [
  "hkdf",
  "hmac",
  "k256",
- "libc",
  "ml-dsa",
  "ml-kem",
  "module-lattice",
@@ -1620,6 +1626,7 @@ name = "virtual-yubikey"
 version = "0.1.0"
 dependencies = [
  "display-backends",
+ "durable-state",
  "libc",
  "p256",
  "signature",
@@ -1637,6 +1644,7 @@ version = "0.1.0"
 dependencies = [
  "const-oid",
  "der",
+ "durable-state",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "minicbor",

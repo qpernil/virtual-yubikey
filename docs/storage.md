@@ -4,7 +4,9 @@
 initialization, exclusive ownership and persistence scheduling for embedded,
 USB and future device hosts. Transports supply only their runtime state access
 and durability policy. Storage is available on Unix-family targets; ephemeral
-core emulation remains independent of it.
+core emulation remains independent of it. Generic file locking, atomic writes,
+and scheduling come from [`durable-state`](https://github.com/qpernil/software-key-core/tree/main/crates/durable-state), a separate crate in the sibling
+`software-key-core` repository.
 
 ## Layout and identity
 
