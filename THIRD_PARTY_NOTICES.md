@@ -8,15 +8,17 @@ YubiHSM Auth, Security Domain and secure-messaging extensions. Specification nam
 command identifiers, AIDs, status values, and other protocol identifiers are
 used for interoperability.
 
-Yubico and YubiKey are registered trademarks of Yubico AB. This independent
-project is not affiliated with, sponsored by, or endorsed by Yubico.
+Yubico and YubiKey are registered trademarks of Yubico AB. Their names are
+used descriptively to identify compatible protocols and products. This
+independent project is not affiliated with, sponsored by, or endorsed by Yubico.
 
-The local development profile currently uses Yubico's USB VID/PID for
-controlled compatibility testing. That identifier is not assigned to this
-project and is not licensed here for redistributed or commercial hardware.
-Stock Yubico software may infer and display a genuine-device model name from
-that compatibility identity; such a label does not indicate affiliation,
-sponsorship, endorsement, or product origin.
+The local development profile uses Yubico's USB VID/PID for controlled, local
+compatibility testing. Those identifiers are not assigned to this project.
+Use of that identity for redistributed, manufactured, or commercial devices
+requires permission from the VID and trademark owner; this repository grants
+no such permission. Host-visible compatibility identity and inferred model
+names do not establish product origin. See [USB identity](README.md#usb-identity)
+for the descriptor rationale and host-tool naming behavior.
 
 ## Rust dependencies
 

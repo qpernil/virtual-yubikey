@@ -50,19 +50,15 @@ discovery, persistent USB application enablement and a configuration lock; see
 [Management configuration](docs/management.md). Applet-specific
 compatibility gaps are documented in the linked applet guides.
 
-The development profile uses the USB VID/PID, manufacturer string, and product
-naming pattern of a YubiKey 5 solely for controlled, local compatibility
-testing while the project owner seeks Yubico's guidance. These descriptor
-values exist only to placate public tooling which identifies compatible USB
-devices from their USB or PC/SC names; they do not claim that this project or
-device is made, assigned, approved, or endorsed by Yubico. `Gadget` in the
-product string keeps the implementation distinguishable in host USB and PC/SC
-interfaces, while the resulting `Yubico YubiKey` reader-name prefix lets public
-Yubico tools classify the CCID transport correctly. Stock Yubico Authenticator
-derives its visible model name from the compatibility identity and the
-Management response, so it may display `YubiKey 5A`. The identity must not be
-used for a redistributed, manufactured, or commercial device without
-permission from the VID and trademark owner.
+### USB identity
+
+The development profile uses the USB VID/PID and naming pattern of a YubiKey 5
+for host-tool compatibility. The manufacturer and product strings produce the
+PC/SC reader name `Yubico YubiKey Gadget FIDO+CCID`. Its `Yubico YubiKey` prefix
+lets public tools classify CCID as USB rather than NFC; `Gadget` distinguishes
+the virtual reader. Stock Yubico Authenticator derives its visible model name
+from the compatibility identity and Management response, so it may display
+`YubiKey 5A`.
 
 Implementation provenance and public sources are recorded in
 [`PROVENANCE.md`](PROVENANCE.md). Dependency and trademark notices are in
@@ -781,10 +777,8 @@ public issue.
 
 ## Independence and trademarks
 
-This is an independent compatibility project. It is not affiliated with,
-sponsored by, or endorsed by Yubico. Yubico and YubiKey are registered
-trademarks of Yubico AB. Their names are used descriptively to identify the
-protocols and products with which this test implementation interoperates.
+Project independence, trademarks, and identity-use restrictions are documented
+in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#standards-and-compatibility-names).
 
 ## License
 

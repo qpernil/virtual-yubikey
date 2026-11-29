@@ -168,14 +168,9 @@ enumeration.
 ConfigFS is therefore primarily a **configuration and lifecycle path**, not a
 path through which normal FIDO or CCID packets flow.
 
-The manufacturer and product strings produce the PC/SC reader name `Yubico
-YubiKey Gadget FIDO+CCID`. The `Yubico YubiKey` prefix lets public Yubico tools
-classify the CCID transport as USB rather than NFC. These descriptor values
-exist only to placate name-based tooling; they do not claim that the project or
-device is made, assigned, approved, or endorsed by Yubico. `Gadget` keeps the
-implementation distinguishable from a physical YubiKey. Stock Yubico
-Authenticator computes its visible model name from the compatibility identity
-and Management response, so it can display `YubiKey 5A`.
+The manufacturer and product strings determine the PC/SC reader name used by
+host software. The [USB identity](../README.md#usb-identity) section describes
+the compatibility naming and host-tool classification behavior.
 
 ### FunctionFS: implement a USB function in userspace
 

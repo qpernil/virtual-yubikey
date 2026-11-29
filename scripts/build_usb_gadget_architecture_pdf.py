@@ -409,7 +409,7 @@ def page_data_paths(story):
     )
     story += [Spacer(1, 5 * mm), p("Virtual YubiKey", "h2")]
     story.append(p("The shared core implements Management, U2F/FIDO2, PIV, OpenPGP, YubiHSM Auth, and Issuer Security Domain. SCP03/SCP11a/b/c protects every selectable CCID applet. HID and CCID share one authenticator and persistent Management configuration; U2F and FIDO2 are independently enabled. Embedded readers share the core and six-record storage runtime, without the worker's physical-touch handling."))
-    story.append(p("The worker advertises the compatibility manufacturer Yubico and product YubiKey Gadget FIDO+CCID for controlled local testing. Gadget distinguishes the virtual reader. Host tools include browsers, ykman, yubico-piv-tool, GnuPG and pkcs11rs. This identity does not imply vendor endorsement."))
+    story.append(p('The worker advertises manufacturer Yubico and product YubiKey Gadget FIDO+CCID. Host tools include browsers, ykman, yubico-piv-tool, GnuPG and pkcs11rs. See the <link href="https://github.com/qpernil/virtual-yubikey#usb-identity" color="#2076B8">README USB identity section</link> for descriptor rationale and host naming behavior.'))
     story += [Spacer(1, 2 * mm), p("Virtual Trezor", "h2")]
     story.append(p("The worker owns its USB personality and direct OUT/IN endpoint traffic. Named display and button resources are restricted to the profile's declared device and GPIO line groups. Upstream firmware composes the 128x64 framebuffer; button handling uses edge events and atomic snapshots. Orderly exit clears the display."))
     story += [Spacer(1, 2 * mm), p("Virtual YubiHSM", "h2")]
