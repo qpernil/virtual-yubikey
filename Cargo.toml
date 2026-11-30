@@ -16,7 +16,7 @@ resolver = "2"
 
 [features]
 # Build the ordinary worker against simulated I/O for process tests.
-worker-harness = ["usb-gadget-worker-io/simulated"]
+worker-harness = ["dep:usb-gadget-harness", "usb-gadget-worker-io/simulated"]
 
 [dependencies]
 libc = "0.2.191"
@@ -25,6 +25,7 @@ software-key-core = { path = "../software-key-core" }
 virtual-yubikey-core = { path = "crates/virtual-yubikey-core" }
 
 [target.'cfg(unix)'.dependencies]
+usb-gadget-harness = { path = "../usb-gadget-supervisor/crates/usb-gadget-harness", optional = true }
 usb-gadget-worker-io = { path = "../usb-gadget-supervisor/crates/usb-gadget-worker-io" }
 usb-gadget-worker = { path = "../usb-gadget-supervisor/crates/usb-gadget-worker" }
 display-backends = { path = "../display-backends" }
@@ -34,7 +35,6 @@ name = "virtual-yubikey-worker"
 path = "src/main.rs"
 
 [dev-dependencies]
-usb-gadget-harness = { path = "../usb-gadget-supervisor/crates/usb-gadget-harness" }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
 signature = "3.0.0"
 toml = "0.9.12"
