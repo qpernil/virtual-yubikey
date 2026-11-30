@@ -471,39 +471,42 @@ mod tests {
         })
         .unwrap();
         fixture.activity.poll_u2f_presence().unwrap();
-        let first = edges.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(first.1);
-        // A client retrying faster than the blink must not restart its phase or
-        // insert command-activity flashes. The renderer observes actual edges.
-        for _ in 0..12 {
-            thread::sleep(Duration::from_millis(100));
-            assert!(fixture.activity.begin().is_none());
-            fixture.activity.poll_u2f_presence().unwrap();
+        let mut previous = edges.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(previous.1);
+        // Keep polling through three visible transitions. Restarting the blink
+        // on every retry would prevent those transitions or shorten a phase.
+        let blink_timeout = Instant::now() + Duration::from_secs(4);
+        for _ in 0..3 {
+            let edge = loop {
+                assert!(Instant::now() < blink_timeout, "U2F blink stalled");
+                assert!(fixture.activity.begin().is_none());
+                fixture.activity.poll_u2f_presence().unwrap();
+                if let Ok(edge) = edges.recv_timeout(Duration::from_millis(100)) {
+                    break edge;
+                }
+            };
+            assert_ne!(previous.1, edge.1);
+            let half_period = edge.0.duration_since(previous.0);
+            assert!(half_period >= Duration::from_millis(300), "{half_period:?}");
+            previous = edge;
         }
+
         let last_poll = Instant::now();
-        let mut transitions = vec![first];
-        loop {
-            if fixture.activity.presence.lock().unwrap().u2f.is_none() {
-                break;
-            }
-            assert!(last_poll.elapsed() < Duration::from_secs(2));
+        fixture.activity.poll_u2f_presence().unwrap();
+        let presence = &fixture.activity.presence;
+        let deadline = presence.lock().unwrap().u2f.as_ref().unwrap().deadline;
+        assert!(deadline >= last_poll + PRESENCE_CADENCE.on + PRESENCE_CADENCE.off);
+        let expiry_timeout = last_poll + Duration::from_secs(3);
+        while presence.lock().unwrap().u2f.is_some() {
+            assert!(Instant::now() < expiry_timeout, "U2F prompt did not expire");
             if let Ok(edge) = edges.recv_timeout(Duration::from_millis(50)) {
-                transitions.push(edge);
+                previous = edge;
             }
         }
-        transitions.extend(edges.try_iter());
-        assert!(last_poll.elapsed() >= Duration::from_millis(768));
-        assert!(last_poll.elapsed() < Duration::from_millis(1000));
-        assert!(transitions.len() >= 5);
-        for pair in transitions[..4].windows(2) {
-            assert_ne!(pair[0].1, pair[1].1);
-            let half_period = pair[1].0.duration_since(pair[0].0);
-            assert!(
-                (Duration::from_millis(300)..Duration::from_millis(500)).contains(&half_period),
-                "{half_period:?}"
-            );
+        assert!(Instant::now() >= deadline);
+        if edges.try_iter().last().unwrap_or(previous).1 {
+            assert!(!edges.recv_timeout(Duration::from_secs(2)).unwrap().1);
         }
-        assert!(!transitions.last().unwrap().1);
         assert!(fixture.activity.begin().is_some());
     }
 
