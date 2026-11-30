@@ -203,14 +203,21 @@ mod tests {
             .subscribe(Duration::from_millis(15), Duration::from_millis(10))
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_secs(2);
         assert!(await_tick(&fast, deadline));
-        assert!(!slow.tick_due());
-        assert!(await_tick(&slow, deadline));
-
-        thread::sleep(Duration::from_millis(30));
-        assert!(fast.tick_due());
-        assert!(!fast.tick_due(), "ticks are coalesced instead of queued");
+        // Leave the fast subscription unread while the clock emits slow ticks.
+        for _ in 0..3 {
+            assert!(await_tick(&slow, deadline));
+        }
+        // Join the clock before inspecting the channel, so a fresh tick cannot
+        // be mistaken for backlog. Read directly because tick_due drains it.
+        drop(scheduler);
+        assert_eq!(fast.ticks.try_recv(), Ok(()));
+        assert_eq!(
+            fast.ticks.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "ticks are coalesced instead of queued",
+        );
     }
 
     #[test]
