@@ -11,6 +11,7 @@ use der::{
 };
 use software_key_core::{
     certificate_signing::{CertificateSigner, subject_public_key_info},
+    composite_ml_dsa::{CompositeMlDsaConstruction, CompositeMlDsaPrivateKey},
     hybrid_kem::{HybridKemConstruction, HybridKemPrivateKey},
     post_quantum::{
         MlDsaParameterSet, MlDsaRandomization, MlKemParameterSet, MlKemPrivateKey,
@@ -183,6 +184,9 @@ enum PivAlgorithm {
     HybridMlKem768P256 = 0xe8,
     HybridMlKem768X25519 = 0xe9,
     HybridMlKem1024P384 = 0xea,
+    CompositeMlDsa44P256 = 0xeb,
+    CompositeMlDsa65P384 = 0xec,
+    CompositeMlDsa87P384 = 0xed,
 }
 
 impl PivAlgorithm {
@@ -205,6 +209,9 @@ impl PivAlgorithm {
             0xe8 => Some(Self::HybridMlKem768P256),
             0xe9 => Some(Self::HybridMlKem768X25519),
             0xea => Some(Self::HybridMlKem1024P384),
+            0xeb => Some(Self::CompositeMlDsa44P256),
+            0xec => Some(Self::CompositeMlDsa65P384),
+            0xed => Some(Self::CompositeMlDsa87P384),
             _ => None,
         }
     }
@@ -223,6 +230,15 @@ impl PivAlgorithm {
             Self::MlKem512 => Some(MlKemParameterSet::MlKem512),
             Self::MlKem768 => Some(MlKemParameterSet::MlKem768),
             Self::MlKem1024 => Some(MlKemParameterSet::MlKem1024),
+            _ => None,
+        }
+    }
+
+    const fn composite_ml_dsa(self) -> Option<CompositeMlDsaConstruction> {
+        match self {
+            Self::CompositeMlDsa44P256 => Some(CompositeMlDsaConstruction::MlDsa44P256),
+            Self::CompositeMlDsa65P384 => Some(CompositeMlDsaConstruction::MlDsa65P384),
+            Self::CompositeMlDsa87P384 => Some(CompositeMlDsaConstruction::MlDsa87P384),
             _ => None,
         }
     }
@@ -253,6 +269,9 @@ impl PivAlgorithm {
             | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
+            | Self::CompositeMlDsa44P256
+            | Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -275,6 +294,9 @@ impl PivAlgorithm {
             | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
+            | Self::CompositeMlDsa44P256
+            | Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -294,6 +316,9 @@ impl PivAlgorithm {
             | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
+            | Self::CompositeMlDsa44P256
+            | Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -316,6 +341,9 @@ impl PivAlgorithm {
             | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
+            | Self::CompositeMlDsa44P256
+            | Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -336,6 +364,8 @@ impl PivAlgorithm {
             Self::HybridMlKem768P256 => 1_153,
             Self::HybridMlKem768X25519 => 1_120,
             Self::HybridMlKem1024P384 => 1_665,
+            Self::CompositeMlDsa44P256 => 32,
+            Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => 64,
         }
     }
 
@@ -353,6 +383,9 @@ impl PivAlgorithm {
             | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
+            | Self::CompositeMlDsa44P256
+            | Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
             | Self::HybridMlKem1024P384 => Some(IMPORT_TAG_PQ_SEED),
         }
     }
@@ -383,6 +416,9 @@ impl PivAlgorithm {
                     | Self::HybridMlKem768P256
                     | Self::HybridMlKem768X25519
                     | Self::HybridMlKem1024P384
+                    | Self::CompositeMlDsa44P256
+                    | Self::CompositeMlDsa65P384
+                    | Self::CompositeMlDsa87P384
             )
     }
 }
@@ -399,6 +435,10 @@ fn generate_private_key(algorithm: PivAlgorithm) -> Result<SoftwarePrivateKey, (
     } else if let Some(parameter_set) = algorithm.ml_kem_parameter_set() {
         MlKemPrivateKey::generate(parameter_set)
             .map(SoftwarePrivateKey::MlKem)
+            .map_err(|_| ())
+    } else if let Some(construction) = algorithm.composite_ml_dsa() {
+        CompositeMlDsaPrivateKey::generate(construction)
+            .map(SoftwarePrivateKey::CompositeMlDsa)
             .map_err(|_| ())
     } else if let Some(construction) = algorithm.hybrid_kem() {
         HybridKemPrivateKey::generate(construction)
@@ -425,6 +465,10 @@ fn private_key_from_serialized(
         MlKemPrivateKey::from_serialized(parameter_set, serialized)
             .map(SoftwarePrivateKey::MlKem)
             .map_err(|_| ())
+    } else if let Some(construction) = algorithm.composite_ml_dsa() {
+        CompositeMlDsaPrivateKey::from_serialized(construction, serialized)
+            .map(SoftwarePrivateKey::CompositeMlDsa)
+            .map_err(|_| ())
     } else if let Some(construction) = algorithm.hybrid_kem() {
         HybridKemPrivateKey::from_seed_slice(construction, serialized)
             .map(SoftwarePrivateKey::HybridKem)
@@ -440,6 +484,7 @@ fn serialized_private_key(key: &SoftwarePrivateKey) -> Result<Zeroizing<Vec<u8>>
         SoftwarePrivateKey::Montgomery(key) => Ok(key.serialized()),
         SoftwarePrivateKey::MlKem(key) => Ok(key.serialized()),
         SoftwarePrivateKey::HybridKem(key) => Ok(Zeroizing::new(key.seed().to_vec())),
+        SoftwarePrivateKey::CompositeMlDsa(key) => key.serialized().map_err(|_| ()),
     }
 }
 
@@ -500,6 +545,11 @@ impl PivKey {
             {
                 Ok(encode_tlv(0x87, &key.public_key()))
             }
+            SoftwarePrivateKey::CompositeMlDsa(key)
+                if self.algorithm.composite_ml_dsa() == Some(key.construction()) =>
+            {
+                Ok(encode_tlv(0x87, &key.public_key()))
+            }
             SoftwarePrivateKey::HybridKem(key)
                 if self.algorithm.hybrid_kem() == Some(key.construction()) =>
             {
@@ -507,12 +557,25 @@ impl PivKey {
             }
             SoftwarePrivateKey::Montgomery(_)
             | SoftwarePrivateKey::MlKem(_)
+            | SoftwarePrivateKey::CompositeMlDsa(_)
             | SoftwarePrivateKey::HybridKem(_) => Err(()),
         }
     }
 
     fn subject_public_key_info(&self) -> Result<SubjectPublicKeyInfoOwned, ()> {
         match &self.private_key {
+            SoftwarePrivateKey::CompositeMlDsa(key)
+                if self.algorithm.composite_ml_dsa() == Some(key.construction()) =>
+            {
+                SubjectPublicKeyInfoOwned::from_der(
+                    &software_key_core::composite_ml_dsa::public_key_info(
+                        key.construction(),
+                        &key.public_key(),
+                    )
+                    .map_err(|_| ())?,
+                )
+                .map_err(|_| ())
+            }
             SoftwarePrivateKey::Signing(key) => {
                 subject_public_key_info(&key.public_key()).map_err(|_| ())
             }
@@ -550,6 +613,7 @@ impl PivKey {
             }
             SoftwarePrivateKey::Montgomery(_)
             | SoftwarePrivateKey::MlKem(_)
+            | SoftwarePrivateKey::CompositeMlDsa(_)
             | SoftwarePrivateKey::HybridKem(_) => Err(()),
         }
     }
@@ -559,6 +623,7 @@ impl PivKey {
             SoftwarePrivateKey::Signing(key) => Ok(key),
             SoftwarePrivateKey::Montgomery(_)
             | SoftwarePrivateKey::MlKem(_)
+            | SoftwarePrivateKey::CompositeMlDsa(_)
             | SoftwarePrivateKey::HybridKem(_) => Err(()),
         }
     }
@@ -1862,7 +1927,8 @@ impl PivApplet {
         let Some(fields) = decode_tlvs(dynamic) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
         };
-        let ml_dsa = key.algorithm.ml_dsa_parameter_set().is_some();
+        let ml_dsa = key.algorithm.ml_dsa_parameter_set().is_some()
+            || key.algorithm.composite_ml_dsa().is_some();
         if fields.len() < 2
             || fields.len() > if ml_dsa { 5 } else { 2 }
             || unique_field(&fields, 0x82) != Some(&[][..])
@@ -1936,6 +2002,9 @@ impl PivApplet {
                 PivAlgorithm::MlKem512 | PivAlgorithm::MlKem768 | PivAlgorithm::MlKem1024 => {
                     input.len() != key.algorithm.input_length()
                 }
+                PivAlgorithm::CompositeMlDsa44P256
+                | PivAlgorithm::CompositeMlDsa65P384
+                | PivAlgorithm::CompositeMlDsa87P384 => input.len() != key.algorithm.input_length(),
                 PivAlgorithm::HybridMlKem768P256
                 | PivAlgorithm::HybridMlKem768X25519
                 | PivAlgorithm::HybridMlKem1024P384 => input.len() != key.algorithm.input_length(),
@@ -1946,7 +2015,24 @@ impl PivApplet {
             if invalid_length {
                 return ResponseApdu::status(STATUS_WRONG_LENGTH).into();
             }
-            if key.algorithm.ml_kem_parameter_set().is_some() {
+            if let Some(suite) = key.algorithm.composite_ml_dsa() {
+                let expected = if suite == CompositeMlDsaConstruction::MlDsa44P256 {
+                    1
+                } else {
+                    3
+                };
+                if prehash.map(|hash| hash.id()) != Some(expected) {
+                    return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
+                }
+                let SoftwarePrivateKey::CompositeMlDsa(private_key) = &key.private_key else {
+                    return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
+                };
+                let Ok(signature) = private_key.sign_prehashed(input, context, randomization)
+                else {
+                    return ResponseApdu::status(STATUS_INTERNAL_ERROR).into();
+                };
+                signature
+            } else if key.algorithm.ml_kem_parameter_set().is_some() {
                 let SoftwarePrivateKey::MlKem(private_key) = &key.private_key else {
                     return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
                 };
@@ -2035,7 +2121,7 @@ impl PivApplet {
                     private_key.derive(peer_public_key).map_err(|_| ())
                 }
                 SoftwarePrivateKey::MlKem(_) => Err(()),
-                SoftwarePrivateKey::HybridKem(_) => Err(()),
+                SoftwarePrivateKey::HybridKem(_) | SoftwarePrivateKey::CompositeMlDsa(_) => Err(()),
             };
             let Ok(shared_secret) = shared_secret else {
                 return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
@@ -2430,6 +2516,122 @@ fn push_tlv(output: &mut Vec<u8>, tag: u32, value: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn composite_ml_dsa_generate_import_sign_attest_and_persist() {
+        for algorithm in [
+            PivAlgorithm::CompositeMlDsa44P256,
+            PivAlgorithm::CompositeMlDsa65P384,
+            PivAlgorithm::CompositeMlDsa87P384,
+        ] {
+            let suite = algorithm.composite_ml_dsa().unwrap();
+            let mut piv = PivApplet::new(29, [5, 8, 0]);
+            authenticate_management(
+                &mut piv,
+                ManagementAlgorithm::Aes192,
+                &FACTORY_MANAGEMENT_KEY,
+            );
+            let generate = encode_tlv(
+                0xac,
+                &[
+                    encode_tlv(0x80, &[algorithm as u8]),
+                    encode_tlv(0xaa, &[PIN_POLICY_NEVER]),
+                ]
+                .concat(),
+            );
+            let response = piv.transmit(&command(INS_GENERATE_ASYMMETRIC, 0, 0x9d, &generate));
+            assert_eq!(response.status, 0x9000);
+            let public = decode_exact_tlv(decode_exact_tlv(&response.data, 0x7f49).unwrap(), 0x87)
+                .unwrap()
+                .to_vec();
+            assert_eq!(public.len(), suite.public_key_length());
+            let digest = suite.prehash().digest(b"composite PIV lifecycle");
+            let hash_id = if algorithm == PivAlgorithm::CompositeMlDsa44P256 {
+                1
+            } else {
+                3
+            };
+            let request = encode_tlv(
+                0x7c,
+                &[
+                    encode_tlv(0x82, &[]),
+                    encode_tlv(0x81, &digest),
+                    encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[hash_id]),
+                    encode_tlv(AUTH_TAG_ML_DSA_CONTEXT, b"ctx"),
+                    encode_tlv(AUTH_TAG_ML_DSA_HEDGE, &[3]),
+                ]
+                .concat(),
+            );
+            let response =
+                piv.transmit(&command(INS_AUTHENTICATE, algorithm as u8, 0x9d, &request));
+            assert_eq!(response.status, 0x9000);
+            let signature =
+                decode_exact_tlv(decode_exact_tlv(&response.data, 0x7c).unwrap(), 0x82).unwrap();
+            software_key_core::composite_ml_dsa::verify(
+                suite,
+                &public,
+                b"composite PIV lifecycle",
+                b"ctx",
+                signature,
+            )
+            .unwrap();
+            let attestation = piv.transmit(&command(INS_ATTEST, 0x9d, 0, &[]));
+            assert_eq!(attestation.status, 0x9000);
+            let certificate = x509_cert::Certificate::from_der(&attestation.data).unwrap();
+            assert_eq!(
+                certificate
+                    .tbs_certificate()
+                    .subject_public_key_info()
+                    .algorithm
+                    .oid,
+                suite.oid()
+            );
+            let state = piv.persistent_state().unwrap();
+            let mut restored = PivApplet::from_persistent_state(29, [5, 8, 0], &state).unwrap();
+            assert_eq!(
+                restored.transmit(&command(INS_AUTHENTICATE, algorithm as u8, 0x9d, &request)),
+                response
+            );
+            authenticate_management(
+                &mut restored,
+                ManagementAlgorithm::Aes192,
+                &FACTORY_MANAGEMENT_KEY,
+            );
+            let key = CompositeMlDsaPrivateKey::generate(suite).unwrap();
+            let import = [
+                encode_tlv(0x09, &key.serialized().unwrap()),
+                encode_tlv(0xaa, &[PIN_POLICY_NEVER]),
+            ]
+            .concat();
+            assert_eq!(
+                restored
+                    .transmit(&command(INS_IMPORT_KEY, algorithm as u8, 0x9e, &import))
+                    .status,
+                0x9000
+            );
+            let metadata = restored.transmit(&command(INS_GET_METADATA, 0, 0x9e, &[]));
+            let fields = decode_tlvs(&metadata.data).unwrap();
+            assert_eq!(
+                decode_exact_tlv(unique_field(&fields, 0x04).unwrap(), 0x87).unwrap(),
+                key.public_key()
+            );
+            let missing_hash = encode_tlv(
+                0x7c,
+                &[encode_tlv(0x82, &[]), encode_tlv(0x81, &digest)].concat(),
+            );
+            assert_eq!(
+                restored
+                    .transmit(&command(
+                        INS_AUTHENTICATE,
+                        algorithm as u8,
+                        0x9e,
+                        &missing_hash
+                    ))
+                    .status,
+                STATUS_INCORRECT_DATA
+            );
+        }
+    }
+
     use super::*;
     use der::Encode;
     use software_key_core::post_quantum::ml_kem_encapsulate;
@@ -3581,6 +3783,7 @@ mod tests {
             SoftwarePrivateKey::Signing(key) => key.public_key(),
             SoftwarePrivateKey::Montgomery(_)
             | SoftwarePrivateKey::MlKem(_)
+            | SoftwarePrivateKey::CompositeMlDsa(_)
             | SoftwarePrivateKey::HybridKem(_) => unreachable!(),
         })
         else {
@@ -3593,6 +3796,7 @@ mod tests {
             SoftwarePrivateKey::Signing(key) => key.public_key(),
             SoftwarePrivateKey::Montgomery(_)
             | SoftwarePrivateKey::MlKem(_)
+            | SoftwarePrivateKey::CompositeMlDsa(_)
             | SoftwarePrivateKey::HybridKem(_) => unreachable!(),
         })
         else {

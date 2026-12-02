@@ -784,3 +784,6 @@ in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#standards-and-compatibility-n
 
 This project is licensed under either the [MIT License](LICENSE-MIT) or the
 [Apache License 2.0](LICENSE-APACHE), at your option.
+
+Virtual PIV supports the [RFC 10073 composite ML-DSA/ECDSA extension](docs/piv-conformance.md#private-post-quantum-piv-extension),
+including combined key lifecycle, signing, persistence and generated-key attestation.

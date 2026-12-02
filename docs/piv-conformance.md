@@ -34,8 +34,8 @@ Yubico-defined commands.
 | Issued-card contents | Reset produces an unprovisioned YubiKey-compatible applet. It does not synthesize the mandatory CCC, CHUID, PIV Authentication certificate, Card Authentication certificate, fingerprint, facial-image, or Security Object contents of an issued PIV Card. Provisioning software may store these objects. |
 | Authentication profiles | The local PIV PIN, PUK, and Administration Key are implemented. Global PIN, pairing-code verification, and on-card biometric comparison are not implemented. |
 | PIV secure messaging | The NIST PIV Secure Messaging key (`04`), cipher suites, SM-AUTH, and Virtual Contact Interface are not implemented. The separate YubiKey/GlobalPlatform boundary implements SCP03 and SCP11a/b/c secure messaging around the selected PIV applet and the other selectable CCID applets. |
-| Algorithms | RSA-2048/3072 and P-256/P-384 cover the applicable current PIV asymmetric profiles. RSA-1024, RSA-4096, Ed25519, and X25519 are YubiKey compatibility algorithms; ML-DSA-44/65/87, ML-KEM-512/768/1024, and the concrete hybrid PQ/T KEMs use the private extension below. |
-| YubiKey attestation | The persistent `F9` key and certificate object `5FFF01` implement the Yubico `ATTEST` command for generated RSA, EC, Ed25519, ML-DSA, ML-KEM, and concrete hybrid KEM keys. Generated certificates copy their issuer and validity from `5FFF01`, use the target key as SubjectPublicKeyInfo, and carry the firmware, serial, PIN/touch-policy, and form-factor extensions. F9 may use RSA, EC, Ed25519, or ML-DSA; changing it refreshes the matching self-signed `5FFF01` certificate. PIV reset preserves the key and certificate. |
+| Algorithms | RSA-2048/3072 and P-256/P-384 cover the applicable current PIV asymmetric profiles. RSA-1024, RSA-4096, Ed25519, and X25519 are YubiKey compatibility algorithms; ML-DSA-44/65/87, ML-KEM-512/768/1024, the concrete hybrid PQ/T KEMs, and RFC 10073 composite signatures use the private extension below. |
+| YubiKey attestation | The persistent `F9` key and certificate object `5FFF01` implement the Yubico `ATTEST` command for generated RSA, EC, Ed25519, ML-DSA, ML-KEM, concrete hybrid KEM, and Composite ML-DSA keys. Generated certificates copy their issuer and validity from `5FFF01`, use the target key as SubjectPublicKeyInfo, and carry the firmware, serial, PIN/touch-policy, and form-factor extensions. F9 may use RSA, EC, Ed25519, or ML-DSA; changing it refreshes the matching self-signed `5FFF01` certificate. PIV reset preserves the key and certificate. |
 
 Ordinary PIV keys and certificate data objects have independent lifecycles.
 Generating or importing a key replaces the key without deleting its existing
@@ -65,12 +65,13 @@ applet uses the following private IDs after its Ed25519 `E0` and X25519 `E1`:
 | `E2`, `E3`, `E4` | ML-DSA-44, -65, -87 | Sign the message or caller-computed digest supplied in `7C { 82 empty, 8A prehash-id, 81 input }`; return the raw signature in `7C { 82 signature }`. |
 | `E5`, `E6`, `E7` | ML-KEM-512, -768, -1024 | Decapsulate the exact-length ciphertext supplied in `7C { 82 empty, 81 ciphertext }`; return the 32-byte shared secret in `7C { 82 secret }`. |
 | `E8`, `E9`, `EA` | MLKEM768-P256, MLKEM768-X25519, MLKEM1024-P384 | Decapsulate the exact-length combined ciphertext supplied in `7C { 82 empty, 81 ciphertext }`; return the construction's 32-byte combined secret in `7C { 82 secret }`. |
+| `EB`, `EC`, `ED` | RFC 10073 MLDSA44/P256, MLDSA65/P384, MLDSA87/P384 | Sign suite-fixed PH(M) with both components through `GENERAL AUTHENTICATE`; return one composite signature. |
 
 `GENERATE ASYMMETRIC KEY PAIR` and key metadata use tag `87` inside the public
-key template `7F49` for the raw ML-DSA, ML-KEM, or combined hybrid public key.
+key template `7F49` for raw ML-DSA, ML-KEM, hybrid KEM, and Composite ML-DSA public keys.
 This tag is also private and may change if PIV standardization assigns a
 different format.
-For ML-DSA only, `GENERAL AUTHENTICATE` requires inner tag `8A` containing
+For ML-DSA and Composite ML-DSA, `GENERAL AUTHENTICATE` requires inner tag `8A` containing
 a one-byte prehash identifier and additionally accepts optional inner
 tag `88` containing a 0–255-byte signing context and optional inner tag `89`
 containing one byte: `01` for hedge preferred (the default), `02` for hedge
@@ -102,7 +103,7 @@ ML-DSA-44/65/87 and 1,632/2,400/3,168 bytes for ML-KEM-512/768/1024.
 The existing `AA` PIN-policy and `AB` touch-policy TLVs are optional.
 Duplicate components, malformed keys, and inconsistent seed/expanded pairs
 are rejected before replacing a slot, using software-key-core validation.
-Tag `09` retains its seed-only meaning; expanded bytes belong in `0A`.
+For standalone ML-DSA and ML-KEM, tag `09` retains its seed-only meaning; expanded bytes belong in `0A`.
 Hybrid KEMs accept only tag `09` with their inseparable 32-byte seed. PKCS #8
 is not a native APDU encoding.
 
@@ -140,6 +141,34 @@ private SubjectPublicKeyInfo OIDs are `1.3.6.1.4.1.41482.11.1`, `.11.2`, and
 key as the BIT STRING. Wrong ciphertext lengths return `6700`; malformed
 traditional public values, algorithm/key mismatches, and unsupported field
 layouts return `6A80` or `6A86` as applicable.
+
+The Composite ML-DSA algorithms `EB`, `EC`, and `ED` implement RFC 10073's
+`id-MLDSA44-ECDSA-P256-SHA256`, `id-MLDSA65-ECDSA-P384-SHA512` and
+`id-MLDSA87-ECDSA-P384-SHA512` respectively. Their public values concatenate
+the ML-DSA public key and uncompressed EC point, with lengths 1377, 2049 and
+2689 bytes. Generation and metadata return `7F49 { 87 composite-public }`.
+Import tag `09` contains the complete composite private encoding: 32-byte
+ML-DSA seed followed by DER ECPrivateKey, with named curve present and publicKey
+absent (83, 96 or 96 bytes). It is not a single-seed format. Persistence uses
+the same validated representation, retaining typed keys in zeroizing storage.
+
+Composite signing takes `7C { 82 empty, 8A prehash-id, 81 PH(M) }`, with the
+existing context `88` and hedging `89` fields. `EB` requires prehash `1`
+(SHA-256, 32 bytes); `EC` and `ED` require `3` (SHA-512, 64 bytes). Other
+selections and missing prehash fields are rejected. Contexts are limited to
+255 bytes. The applet constructs the RFC representative and performs both
+private signatures internally, returning `7C { 82 composite-signature }`.
+The signature contains fixed-width ML-DSA followed by variable-length DER ECDSA,
+with maximum lengths 2492, 3413 and 4731 bytes. ECDSA is deterministic; hedging
+controls apply to ML-DSA. Verification requires both components.
+
+Generated composite keys can be attested using the standard SPKI OIDs
+`1.3.6.1.5.5.7.6.40`, `.46` and `.49`; imported keys cannot claim generated-key
+attestation. Composite keys cannot serve as F9 attestation issuers. Tests cover
+generation, private import, context-bound signing, missing-prehash rejection,
+persistence and generated-key attestation. Shared-core tests use the published
+RFC signatures, encodings and certificates; PKCS11RS runs the matching provider
+matrix through APDUs.
 
 ML-DSA signatures and PQC certificates can exceed one 3,072-byte CCID message.
 The applet uses the shared APDU response and CCID chaining paths; consumers
