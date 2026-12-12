@@ -65,7 +65,7 @@ applet uses the following private IDs after its Ed25519 `E0` and X25519 `E1`:
 | `E2`, `E3`, `E4` | ML-DSA-44, -65, -87 | Sign the message or caller-computed digest supplied in `7C { 82 empty, 8A prehash-id, 81 input }`; return the raw signature in `7C { 82 signature }`. |
 | `E5`, `E6`, `E7` | ML-KEM-512, -768, -1024 | Decapsulate the exact-length ciphertext supplied in `7C { 82 empty, 81 ciphertext }`; return the 32-byte shared secret in `7C { 82 secret }`. |
 | `E8`, `E9`, `EA` | MLKEM768-P256, MLKEM768-X25519, MLKEM1024-P384 | Decapsulate the exact-length combined ciphertext supplied in `7C { 82 empty, 81 ciphertext }`; return the construction's 32-byte combined secret in `7C { 82 secret }`. |
-| `EB`, `EC`, `ED` | RFC 10073 MLDSA44/P256, MLDSA65/P384, MLDSA87/P384 | Sign suite-fixed PH(M) with both components through `GENERAL AUTHENTICATE`; return one composite signature. |
+| `EB`, `EC`, `ED`, `EE` | RFC 10073 MLDSA44/P256, MLDSA65/P384, MLDSA87/P384, MLDSA44/Ed25519 | Sign suite-fixed PH(M) with both components through `GENERAL AUTHENTICATE`; return one composite signature. |
 
 `GENERATE ASYMMETRIC KEY PAIR` and key metadata use tag `87` inside the public
 key template `7F49` for raw ML-DSA, ML-KEM, hybrid KEM, and Composite ML-DSA public keys.
@@ -142,28 +142,30 @@ key as the BIT STRING. Wrong ciphertext lengths return `6700`; malformed
 traditional public values, algorithm/key mismatches, and unsupported field
 layouts return `6A80` or `6A86` as applicable.
 
-The Composite ML-DSA algorithms `EB`, `EC`, and `ED` implement RFC 10073's
-`id-MLDSA44-ECDSA-P256-SHA256`, `id-MLDSA65-ECDSA-P384-SHA512` and
-`id-MLDSA87-ECDSA-P384-SHA512` respectively. Their public values concatenate
-the ML-DSA public key and uncompressed EC point, with lengths 1377, 2049 and
-2689 bytes. Generation and metadata return `7F49 { 87 composite-public }`.
-Import tag `09` contains the complete composite private encoding: 32-byte
-ML-DSA seed followed by DER ECPrivateKey, with named curve present and publicKey
-absent (83, 96 or 96 bytes). It is not a single-seed format. Persistence uses
+The Composite ML-DSA algorithms `EB`, `EC`, `ED`, and `EE` implement
+RFC 10073's `id-MLDSA44-ECDSA-P256-SHA256`, `id-MLDSA65-ECDSA-P384-SHA512`,
+`id-MLDSA87-ECDSA-P384-SHA512`, and `id-MLDSA44-Ed25519-SHA512`. The public
+value concatenates the ML-DSA public key and either the uncompressed EC point
+or the 32-byte Ed25519 public key. Generation and metadata return
+`7F49 { 87 composite-public }`; public lengths are 1377, 2049, 2689, and 1344 bytes.
+Import tag `09` contains the 32-byte ML-DSA seed followed by DER ECPrivateKey
+with named curve present and publicKey absent, or the 32-byte Ed25519 seed.
+The respective private lengths are 83, 96, 96, and 64 bytes. Persistence uses
 the same validated representation, retaining typed keys in zeroizing storage.
 
 Composite signing takes `7C { 82 empty, 8A prehash-id, 81 PH(M) }`, with the
 existing context `88` and hedging `89` fields. `EB` requires prehash `1`
-(SHA-256, 32 bytes); `EC` and `ED` require `3` (SHA-512, 64 bytes). Other
+(SHA-256, 32 bytes). `EC`, `ED`, and `EE` require `3` (SHA-512, 64 bytes). Other
 selections and missing prehash fields are rejected. Contexts are limited to
 255 bytes. The applet constructs the RFC representative and performs both
 private signatures internally, returning `7C { 82 composite-signature }`.
-The signature contains fixed-width ML-DSA followed by variable-length DER ECDSA,
-with maximum lengths 2492, 3413 and 4731 bytes. ECDSA is deterministic; hedging
-controls apply to ML-DSA. Verification requires both components.
+The signature contains fixed-width ML-DSA followed by variable-length DER ECDSA
+or the 64-byte Ed25519 signature. Maximum lengths are 2492, 3413, 4731, and
+2484 bytes. Hedging controls apply to ML-DSA. Verification requires both
+components.
 
 Generated composite keys can be attested using the standard SPKI OIDs
-`1.3.6.1.5.5.7.6.40`, `.46` and `.49`; imported keys cannot claim generated-key
+`1.3.6.1.5.5.7.6.40`, `.46`, `.49`, and `.39`. Imported keys cannot claim generated-key
 attestation. Composite keys cannot serve as F9 attestation issuers. Tests cover
 generation, private import, context-bound signing, missing-prehash rejection,
 persistence and generated-key attestation. Shared-core tests use the published

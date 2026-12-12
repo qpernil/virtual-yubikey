@@ -187,6 +187,7 @@ enum PivAlgorithm {
     CompositeMlDsa44P256 = 0xeb,
     CompositeMlDsa65P384 = 0xec,
     CompositeMlDsa87P384 = 0xed,
+    CompositeMlDsa44Ed25519 = 0xee,
 }
 
 impl PivAlgorithm {
@@ -212,6 +213,7 @@ impl PivAlgorithm {
             0xeb => Some(Self::CompositeMlDsa44P256),
             0xec => Some(Self::CompositeMlDsa65P384),
             0xed => Some(Self::CompositeMlDsa87P384),
+            0xee => Some(Self::CompositeMlDsa44Ed25519),
             _ => None,
         }
     }
@@ -239,6 +241,7 @@ impl PivAlgorithm {
             Self::CompositeMlDsa44P256 => Some(CompositeMlDsaConstruction::MlDsa44P256),
             Self::CompositeMlDsa65P384 => Some(CompositeMlDsaConstruction::MlDsa65P384),
             Self::CompositeMlDsa87P384 => Some(CompositeMlDsaConstruction::MlDsa87P384),
+            Self::CompositeMlDsa44Ed25519 => Some(CompositeMlDsaConstruction::MlDsa44Ed25519),
             _ => None,
         }
     }
@@ -272,6 +275,7 @@ impl PivAlgorithm {
             | Self::CompositeMlDsa44P256
             | Self::CompositeMlDsa65P384
             | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -297,6 +301,7 @@ impl PivAlgorithm {
             | Self::CompositeMlDsa44P256
             | Self::CompositeMlDsa65P384
             | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -319,6 +324,7 @@ impl PivAlgorithm {
             | Self::CompositeMlDsa44P256
             | Self::CompositeMlDsa65P384
             | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -344,6 +350,7 @@ impl PivAlgorithm {
             | Self::CompositeMlDsa44P256
             | Self::CompositeMlDsa65P384
             | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519
             | Self::HybridMlKem1024P384 => None,
         }
     }
@@ -365,7 +372,9 @@ impl PivAlgorithm {
             Self::HybridMlKem768X25519 => 1_120,
             Self::HybridMlKem1024P384 => 1_665,
             Self::CompositeMlDsa44P256 => 32,
-            Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => 64,
+            Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519 => 64,
         }
     }
 
@@ -386,6 +395,7 @@ impl PivAlgorithm {
             | Self::CompositeMlDsa44P256
             | Self::CompositeMlDsa65P384
             | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519
             | Self::HybridMlKem1024P384 => Some(IMPORT_TAG_PQ_SEED),
         }
     }
@@ -419,6 +429,7 @@ impl PivAlgorithm {
                     | Self::CompositeMlDsa44P256
                     | Self::CompositeMlDsa65P384
                     | Self::CompositeMlDsa87P384
+                    | Self::CompositeMlDsa44Ed25519
             )
     }
 }
@@ -2004,7 +2015,10 @@ impl PivApplet {
                 }
                 PivAlgorithm::CompositeMlDsa44P256
                 | PivAlgorithm::CompositeMlDsa65P384
-                | PivAlgorithm::CompositeMlDsa87P384 => input.len() != key.algorithm.input_length(),
+                | PivAlgorithm::CompositeMlDsa87P384
+                | PivAlgorithm::CompositeMlDsa44Ed25519 => {
+                    input.len() != key.algorithm.input_length()
+                }
                 PivAlgorithm::HybridMlKem768P256
                 | PivAlgorithm::HybridMlKem768X25519
                 | PivAlgorithm::HybridMlKem1024P384 => input.len() != key.algorithm.input_length(),
@@ -2522,6 +2536,7 @@ mod tests {
             PivAlgorithm::CompositeMlDsa44P256,
             PivAlgorithm::CompositeMlDsa65P384,
             PivAlgorithm::CompositeMlDsa87P384,
+            PivAlgorithm::CompositeMlDsa44Ed25519,
         ] {
             let suite = algorithm.composite_ml_dsa().unwrap();
             let mut piv = PivApplet::new(29, [5, 8, 0]);
