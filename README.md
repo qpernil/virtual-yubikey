@@ -738,6 +738,8 @@ template.
 
 ```sh
 cargo build --release --locked
+sudo install -o root -g root -m 0755 target/release/virtual-yubikey-worker \
+  /opt/usb-gadget-supervisor/virtual-yubikey-worker
 cp profiles/virtual-yubikey.toml /tmp/virtual-yubikey.toml
 editor /tmp/virtual-yubikey.toml
 sudo install -o root -g root -m 0644 \
@@ -749,11 +751,11 @@ sudo systemctl enable --now \
   usb-gadget-supervisor@virtual-yubikey.service
 ```
 
-That is the entire device-specific installation: one small profile containing
-the worker launch and resource boundary. The worker owns its USB personality
-and drives the display through the shared `display-backends` crate; the worker
-and touch helper run directly from `target/release`. A normal update is
-`git pull`, rebuild, and restart; reinstall the profile only when it changes.
+Use `/opt/usb-gadget-supervisor/virtual-yubikey-worker` for `worker.command`.
+The service hides home directories. The profile and executable must have
+root-owned parents without symlinks or group/other write access. Reinstall
+the worker after each rebuild and restart the service. Reinstall the profile
+when it changes.
 
 The supervisor rejects a profile that is not a regular root-owned file. It
 accepts a worker owned by root or its configured unprivileged user, but rejects
