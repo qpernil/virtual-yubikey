@@ -6,3 +6,6 @@ rust-version = "1.95"
 description = "Shared ISO 7816 framing and applet-owned YubiKey APDU specifications"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[lints]
+workspace = true

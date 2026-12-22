@@ -30,10 +30,7 @@ mod worker_protocol;
 use std::env;
 use std::io;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-
-#[cfg(unix)]
-pub(crate) static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+use usb_gadget_worker::unix::{STOP_REQUESTED, install_worker_signal_handlers};
 
 fn main() {
     if let Err(error) = run() {
@@ -48,7 +45,7 @@ fn run() -> io::Result<()> {
 
     #[cfg(unix)]
     {
-        install_signal_handlers()?;
+        install_worker_signal_handlers()?;
         functionfs::run_worker(options.serial, options.display, options.persistence)
     }
 
@@ -60,25 +57,4 @@ fn run() -> io::Result<()> {
             "the virtual YubiKey worker requires Unix handles",
         ))
     }
-}
-
-#[cfg(unix)]
-fn install_signal_handlers() -> io::Result<()> {
-    unsafe extern "C" fn stop(_signal: i32) {
-        STOP_REQUESTED.store(true, Ordering::Relaxed);
-    }
-
-    unsafe extern "C" {
-        fn signal(signal: i32, handler: unsafe extern "C" fn(i32)) -> usize;
-    }
-
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
-    const SIG_ERR: usize = usize::MAX;
-
-    // SAFETY: `stop` has the C signal-handler ABI and only stores to an atomic.
-    if unsafe { signal(SIGINT, stop) } == SIG_ERR || unsafe { signal(SIGTERM, stop) } == SIG_ERR {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }

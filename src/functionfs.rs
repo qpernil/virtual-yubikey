@@ -14,8 +14,6 @@ use std::env;
 #[cfg(unix)]
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -59,11 +57,7 @@ pub(crate) fn run_worker(
     display_kind: crate::cli::DisplayKind,
     persistence_mode: PersistenceMode,
 ) -> io::Result<()> {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { geteuid() } == 0 {
+    if usb_gadget_worker::unix::is_root() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "refusing to run the protocol worker as root",
@@ -423,7 +417,7 @@ impl Endpoints {
         let mut ccid_in = None;
         let mut ccid_interrupt = None;
         for (entry, file) in record.body[2..].as_chunks::<4>().0.iter().zip(record.files) {
-            set_nonblocking(&file)?;
+            usb_gadget_worker::unix::set_nonblocking(&file)?;
             let address = entry[0];
             let transfer_type = entry[1];
             let packet_size = u16::from_be_bytes(entry[2..4].try_into().unwrap());
@@ -642,14 +636,9 @@ fn serve_control(
             },
         ];
         // A timeout lets signal and endpoint failures terminate the generation.
-        let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, 250) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
+        let Some(_) = usb_gadget_worker::unix::poll(&mut poll_fds, 250)? else {
+            continue;
+        };
         if STOP_REQUESTED.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -795,14 +784,9 @@ fn wait_for_reinsert(
                 revents: 0,
             },
         ];
-        let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, -1) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
+        let Some(_) = usb_gadget_worker::unix::poll(&mut poll_fds, -1)? else {
+            continue;
+        };
         if poll_fds[0].revents != 0 {
             return match control.receive() {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
@@ -1783,20 +1767,6 @@ fn write_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 #[cfg(unix)]
 fn endpoint_is_unavailable(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(11 | 19 | 32 | 108))
-}
-
-#[cfg(unix)]
-fn set_nonblocking(file: &File) -> io::Result<()> {
-    // FunctionFS continues to block for an enabled transfer. O_NONBLOCK only
-    // prevents a new operation from sleeping while its endpoint is disabled.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(unix)]

@@ -26,3 +26,6 @@ durable-state = { path = "../../../software-key-core/crates/durable-state" }
 ed25519-dalek = "3.0.0"
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
 signature = "3.0.0"
+
+[lints]
+workspace = true
