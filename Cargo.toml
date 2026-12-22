@@ -46,3 +46,13 @@ toml = "0.9.12"
 name = "worker_harness"
 path = "tests/worker_harness.rs"
 required-features = ["worker-harness"]
+
+# Keep cryptographic dependencies optimized in debug and test builds.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev-fast]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"
