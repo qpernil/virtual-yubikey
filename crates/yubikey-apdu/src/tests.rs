@@ -1,4 +1,25 @@
 use crate::*;
+
+#[test]
+fn decoded_apdus_preserve_short_and_extended_length_fields() {
+    for len in 0..=260 {
+        let mut raw = vec![0, 0x47, 0x80, 0];
+        if len > 255 {
+            raw.push(0);
+            raw.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            raw.push(len as u8);
+        }
+        raw.extend((0..len).map(|i| i as u8));
+        assert_eq!(CommandApdu::decode(&raw).unwrap().encode().unwrap(), raw);
+        for end in 0..raw.len() {
+            if let Ok(cmd) = CommandApdu::decode(&raw[..end]) {
+                assert_eq!(cmd.encode().unwrap(), raw[..end]);
+            }
+        }
+    }
+}
+
 #[test]
 fn fixed_wire_cases_preserve_every_header_byte() {
     for raw in [

@@ -2829,6 +2829,18 @@ fn pin_hash_matches(protocol: u8, shared: &[u8], encrypted: &[u8], pin: &[u8]) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_decoders_handle_each_cbor_leading_byte_and_truncation() {
+        for head in 0..=255 {
+            let input = [head, 1, 0x41, 0x01, 2, 0xa0, 3, 0x80];
+            for end in 0..=input.len() {
+                let _ = super::decode_preview_request(&input[..end], true);
+                let _ = super::decode_preview_request(&input[..end], false);
+                let _ = super::decode_credential_management_request(&input[..end]);
+            }
+        }
+    }
+
     use super::*;
 
     // Credential/algorithm vectors below use a deterministic authorization

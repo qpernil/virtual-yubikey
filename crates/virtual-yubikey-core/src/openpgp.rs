@@ -1127,6 +1127,23 @@ fn transmit(c: &CommandApdu<'_>) -> ResponseApdu {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tlv_round_trips_across_length_boundaries_and_rejects_truncation() {
+        for tag in [0x81, 0x5f48] {
+            for length in [1, 127, 128, 255, 256, 1024] {
+                let value = vec![0xac; length];
+                let encoded = super::tlv(tag, &value);
+                assert_eq!(
+                    super::parse_tlvs(&encoded).unwrap(),
+                    vec![(tag, value.as_slice())]
+                );
+                for end in 1..encoded.len() {
+                    assert!(super::parse_tlvs(&encoded[..end]).is_err());
+                }
+            }
+        }
+    }
+
     fn send(state: &mut OpenPgp, ins: u8, p1: u8, p2: u8, data: &[u8]) -> ResponseApdu {
         let c = CommandApdu {
             cla: 0,
