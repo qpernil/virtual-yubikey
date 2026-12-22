@@ -18,7 +18,7 @@ fn ccm(
     nonce: &[u8],
     data: &[u8],
     encrypt: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut aad = b"virtual-yubikey.u2f.v1".to_vec();
     aad.extend_from_slice(&HANDLE_PREFIX);
     aad.extend_from_slice(app);
@@ -45,7 +45,7 @@ pub(super) fn unwrap(state: &FidoState, handle: &[u8], app: &[u8]) -> Option<Sof
         return None;
     }
     let master = state.u2f_wrapping_key.as_ref()?;
-    let private = Zeroizing::new(ccm(master, app, &handle[4..16], &handle[16..], false).ok()?);
+    let private = ccm(master, app, &handle[4..16], &handle[16..], false).ok()?;
     SoftwareSigningKey::from_serialized_for_kind(KeyKind::Ec(EcCurve::P256), &private).ok()
 }
 

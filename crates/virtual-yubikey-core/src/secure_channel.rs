@@ -1,6 +1,8 @@
 use crate::{CommandApdu, OwnedCommandApdu, ResponseApdu};
 use software_key_core::{
-    secure_channel::{pad_iso7816, scp03_cryptogram, scp03_kdf, unpad_iso7816, x963_kdf_sha256},
+    secure_channel::{
+        pad_iso7816, scp03_cryptogram, scp03_kdf, unpad_iso7816_secret, x963_kdf_sha256,
+    },
     software_key_agreement::derive_with_signing_key,
     software_signing::{EcCurve, KeyKind, SoftwarePublicKey, SoftwareSigningKey},
     software_symmetric::{aes_cmac, decrypt_aes_cbc, encrypt_aes_block, encrypt_aes_cbc},
@@ -433,9 +435,8 @@ impl SecureChannel {
                 return Err(0x6982);
             }
             let iv = session.command_iv(false).map_err(|_| 0x6f00_u16)?;
-            data =
-                unpad_iso7816(decrypt_aes_cbc(&session.s_enc, &iv, &data).map_err(|_| 0x6982_u16)?)
-                    .map_err(|_| 0x6982_u16)?;
+            let clear = decrypt_aes_cbc(&session.s_enc, &iv, &data).map_err(|_| 0x6982_u16)?;
+            data = std::mem::take(&mut *unpad_iso7816_secret(clear).map_err(|_| 0x6982_u16)?);
         }
         Ok(OwnedCommandApdu {
             cla: command.cla & !0x0c,
@@ -597,7 +598,9 @@ mod tests {
                 Vec::new()
             } else {
                 let iv = self.command_iv(true);
-                unpad_iso7816(decrypt_aes_cbc(&self.s_enc, &iv, &protected_data).unwrap()).unwrap()
+                unpad_iso7816_secret(decrypt_aes_cbc(&self.s_enc, &iv, &protected_data).unwrap())
+                    .unwrap()
+                    .to_vec()
             };
             ResponseApdu {
                 data,

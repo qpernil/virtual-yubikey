@@ -724,9 +724,8 @@ impl SecurityDomain {
                         if wrapped.len() != 16 {
                             return Err(0x6a80);
                         }
-                        let key = Zeroizing::new(
-                            decrypt_aes_cbc(dek, &[0; 16], wrapped).map_err(|_| 0x6a80_u16)?,
-                        );
+                        let key =
+                            decrypt_aes_cbc(dek, &[0; 16], wrapped).map_err(|_| 0x6a80_u16)?;
                         let (&length, remaining) = data.split_first().ok_or(0x6a80_u16)?;
                         if length != 3 || remaining.len() < 3 {
                             return Err(0x6a80);
@@ -754,9 +753,8 @@ impl SecurityDomain {
                         if wrapped.len() != 32 {
                             return Err(0x6a80);
                         }
-                        let scalar = Zeroizing::new(
-                            decrypt_aes_cbc(dek, &[0; 16], wrapped).map_err(|_| 0x6a80_u16)?,
-                        );
+                        let scalar =
+                            decrypt_aes_cbc(dek, &[0; 16], wrapped).map_err(|_| 0x6a80_u16)?;
                         Material::Private(
                             SoftwareSigningKey::from_serialized_for_kind(
                                 KeyKind::Ec(EcCurve::P256),

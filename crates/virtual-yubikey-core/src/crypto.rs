@@ -38,7 +38,9 @@ pub(crate) fn aes_cbc(
 ) -> Result<Vec<u8>, ()> {
     match direction {
         Direction::Encrypt => encrypt_aes_cbc(key, iv, data),
-        Direction::Decrypt => decrypt_aes_cbc(key, iv, data),
+        Direction::Decrypt => {
+            decrypt_aes_cbc(key, iv, data).map(|mut clear| std::mem::take(&mut *clear))
+        }
     }
     .map_err(|_| ())
 }
