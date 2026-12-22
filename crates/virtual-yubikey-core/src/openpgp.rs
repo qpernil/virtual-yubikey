@@ -654,10 +654,17 @@ impl OpenPgp {
                     .sign_rsa_pkcs1v15_payload(c.data)
                     .map(|s| s.into_bytes())
                     .map_err(|_| 0x6a80u16)?,
-                (Algorithm::Ec(curve), Key::Signing(key)) => key
-                    .sign_prehash(curve.signature_scheme(), c.data)
-                    .map(|s| s.into_bytes())
-                    .map_err(|_| 0x6a80u16)?,
+                (Algorithm::Ec(curve), Key::Signing(key)) => {
+                    // OpenPGP may supply a complete hash wider than the curve.
+                    // Use its leftmost bits before invoking the raw signer.
+                    if c.data.len() > 64 {
+                        return Err(CryptoError::Status(0x6a80));
+                    }
+                    let digest = &c.data[..c.data.len().min(curve.field_bytes())];
+                    key.sign_prehash(curve.signature_scheme(), digest)
+                        .map(|s| s.into_bytes())
+                        .map_err(|_| 0x6a80u16)?
+                }
                 (Algorithm::Ed25519, Key::Signing(key)) => key
                     .sign_message(EdwardsCurve::Ed25519.signature_scheme(), c.data)
                     .map(|s| s.into_bytes())

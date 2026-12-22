@@ -230,6 +230,14 @@ native OATH path and PKCS #11 mapping use the same protocol as physical readers.
 
 ## OpenPGP
 
+ECDSA accepts hashes up to 64 bytes. On smaller curves the applet passes
+the leftmost bytes up to the curve width to the raw signer. Supply SHA-512
+without padding. Review the signing history of P-521 keys in
+`openpgp-<serial>.cbor`, including imported keys and replicas. If an affected
+signer may have used a deterministic prehash of 66 bytes or more, follow
+[the rotation guidance](https://rustsec.org/advisories/RUSTSEC-2026-0662.html)
+before signing again.
+
 The OpenPGP card 3.4.1 applet provides separate signature, decipher, and
 authentication key slots; key generation and import; public-key reads;
 certificates; fingerprints and creation times; PIN/recovery administration;
