@@ -695,7 +695,10 @@ be deterministic in a multi-UDC system.
 
 The private version-1 `SOCK_SEQPACKET` channel carries 20-byte record headers,
 typed bodies, and attached file descriptors via `SCM_RIGHTS`. It never carries
-normal USB frames.
+normal USB frames. Both virtual devices use `usb_gadget_worker::control`.
+The receiver takes ownership of all delivered descriptors before validating
+the record, so rejection closes every descriptor. The YubiKey adapter
+validates the resource names and converts accepted descriptors to worker files.
 
 ```mermaid
 stateDiagram-v2
