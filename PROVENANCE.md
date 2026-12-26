@@ -28,7 +28,9 @@ code licensed by this repository.
 
 Compatibility validation uses normal, documented host applications and
 protocol exchanges with software including browsers, PC/SC, `ykman`,
-`yubico-piv-tool`, `pkcs11rs`, and Yubico Authenticator. Independently observed protocol
+`yubico-piv-tool`, `pkcs11rs`, and Yubico Authenticator. The PIV integration
+test uses Yubico's published Rust `yubikit` client over an in-memory APDU
+connection with platform transports disabled. Independently observed protocol
 facts and test transcripts become independently written Rust code and
 regression tests; vendor source code is not copied.
 

@@ -180,11 +180,13 @@ ML-DSA-44/65/87, ML-KEM-512/768/1024, and concrete hybrid PQ/T KEM key generatio
 import and seed/expanded/combined standalone PQC import, metadata, signing, raw RSA private operations,
 ECDH/X25519 agreement, ML-KEM and hybrid-KEM decapsulation, and key move/delete. Reads of the
 four biometric and printed-information objects enforce PIV PIN verification.
+Standalone ML-DSA supports message, HashML-DSA and external-μ signing.
 Standalone ML-DSA/ML-KEM imports and persistence share software-key-core
 validation with the PKCS #11 software token and virtual YubiHSM. PIV import
-uses tag `09` for seeds and `0A` for expanded keys, accepting both with a full
-consistency check. Persistent records retain seeds when known and expanded keys
-otherwise. Hybrid imports use one 32-byte seed for both components.
+uses YubiKit seed tags `09` (ML-DSA) and `0A` (ML-KEM). Extension tag `0B`
+carries an expanded key. The applet checks consistency when both the seed
+and expanded key are present. Persistent records retain seeds when known
+and expanded keys otherwise. Hybrid imports use one 32-byte seed for both components.
 
 Generated RSA, EC, Ed25519, ML-DSA, and ML-KEM keys can be attested by the
 persistent RSA, EC, Ed25519, or ML-DSA key in slot F9. Changing F9 refreshes
@@ -194,7 +196,8 @@ replaced as `piv-<serial>.cbor` in the configured state directory.
 
 This is a YubiKey-compatible PIV applet rather than a claim of complete PIV Card
 conformance. The exact standards boundary, YubiKey extensions, and current gaps
-are recorded in [`docs/piv-conformance.md`](docs/piv-conformance.md). The
+are recorded in [`docs/piv-conformance.md`](docs/piv-conformance.md), including
+the [hardware-free YubiKit test](docs/piv-conformance.md#post-quantum-piv-operations). The
 remaining compatibility work includes CCID cancellation and simulated
 fingerprint policy.
 

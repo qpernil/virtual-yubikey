@@ -34,7 +34,7 @@ Yubico-defined commands.
 | Issued-card contents | Reset produces an unprovisioned YubiKey-compatible applet. It does not synthesize the mandatory CCC, CHUID, PIV Authentication certificate, Card Authentication certificate, fingerprint, facial-image, or Security Object contents of an issued PIV Card. Provisioning software may store these objects. |
 | Authentication profiles | The local PIV PIN, PUK, and Administration Key are implemented. Global PIN, pairing-code verification, and on-card biometric comparison are not implemented. |
 | PIV secure messaging | The NIST PIV Secure Messaging key (`04`), cipher suites, SM-AUTH, and Virtual Contact Interface are not implemented. The separate YubiKey/GlobalPlatform boundary implements SCP03 and SCP11a/b/c secure messaging around the selected PIV applet and the other selectable CCID applets. |
-| Algorithms | RSA-2048/3072 and P-256/P-384 cover the applicable current PIV asymmetric profiles. RSA-1024, RSA-4096, Ed25519, and X25519 are YubiKey compatibility algorithms; ML-DSA-44/65/87, ML-KEM-512/768/1024, the concrete hybrid PQ/T KEMs, and RFC 10073 composite signatures use the private extension below. |
+| Algorithms | RSA-2048/3072 and P-256/P-384 cover the applicable current PIV asymmetric profiles. RSA-1024, RSA-4096, Ed25519, and X25519 are YubiKey compatibility algorithms; ML-DSA-44/65/87, ML-KEM-512/768/1024, the concrete hybrid PQ/T KEMs, and RFC 10073 composite signatures are described below. |
 | YubiKey attestation | The persistent `F9` key and certificate object `5FFF01` implement the Yubico `ATTEST` command for generated RSA, EC, Ed25519, ML-DSA, ML-KEM, concrete hybrid KEM, and Composite ML-DSA keys. Generated certificates copy their issuer and validity from `5FFF01`, use the target key as SubjectPublicKeyInfo, and carry the firmware, serial, PIN/touch-policy, and form-factor extensions. F9 may use RSA, EC, Ed25519, or ML-DSA; changing it refreshes the matching self-signed `5FFF01` certificate. PIV reset preserves the key and certificate. |
 
 Ordinary PIV keys and certificate data objects have independent lifecycles.
@@ -53,31 +53,41 @@ The resulting next-APDU behavior is also verified against YubiKey firmware
 `GENERAL AUTHENTICATE` APDU command chaining concerns a different transport
 mechanism.
 
-## Private post-quantum PIV extension
+## Post-quantum PIV operations
 
-The [NIST PIV PQC working draft](https://pages.nist.gov/piv-standards/pqc-overview/)
-identifies ML-DSA signing and ML-KEM decapsulation through `GENERAL AUTHENTICATE`,
-but has not assigned interoperable PIV algorithm IDs or public-key TLVs. This
-applet uses the following private IDs after its Ed25519 `E0` and X25519 `E1`:
+Standalone ML-DSA and ML-KEM use the wire encodings in
+[Yubico's Rust PIV client](https://github.com/Yubico/yubikey-manager/blob/1efbdce82fd4753a184cd7163e783505bc7d5997/crates/yubikit/src/piv.rs).
+The hybrid and composite algorithms are virtual-card extensions.
 
 | P1 algorithm ID | Key type | Operation |
 | --- | --- | --- |
-| `E2`, `E3`, `E4` | ML-DSA-44, -65, -87 | Sign the message or caller-computed digest supplied in `7C { 82 empty, 8A prehash-id, 81 input }`; return the raw signature in `7C { 82 signature }`. |
-| `E5`, `E6`, `E7` | ML-KEM-512, -768, -1024 | Decapsulate the exact-length ciphertext supplied in `7C { 82 empty, 81 ciphertext }`; return the 32-byte shared secret in `7C { 82 secret }`. |
+| `E2`, `E3`, `E4` | ML-DSA-44, -65, -87 | Sign `7C { 82 empty, [87 context], 81 message }`; return the raw signature in `7C { 82 signature }`. |
+| `E5`, `E6`, `E7` | ML-KEM-512, -768, -1024 | Decapsulate the exact-length ciphertext supplied in `7C { 82 empty, 86 ciphertext }`; return the 32-byte shared secret in `7C { 82 secret }`. |
 | `E8`, `E9`, `EA` | MLKEM768-P256, MLKEM768-X25519, MLKEM1024-P384 | Decapsulate the exact-length combined ciphertext supplied in `7C { 82 empty, 81 ciphertext }`; return the construction's 32-byte combined secret in `7C { 82 secret }`. |
 | `EB`, `EC`, `ED`, `EE` | RFC 10073 MLDSA44/P256, MLDSA65/P384, MLDSA87/P384, MLDSA44/Ed25519 | Sign suite-fixed PH(M) with both components through `GENERAL AUTHENTICATE`; return one composite signature. |
 
-`GENERATE ASYMMETRIC KEY PAIR` and key metadata use tag `87` inside the public
-key template `7F49` for raw ML-DSA, ML-KEM, hybrid KEM, and Composite ML-DSA public keys.
-This tag is also private and may change if PIV standardization assigns a
-different format.
-For ML-DSA and Composite ML-DSA, `GENERAL AUTHENTICATE` requires inner tag `8A` containing
-a one-byte prehash identifier and additionally accepts optional inner
-tag `88` containing a 0–255-byte signing context and optional inner tag `89`
-containing one byte: `01` for hedge preferred (the default), `02` for hedge
-required, or `03` for deterministic required. Duplicate, unknown, or
-malformed option fields are rejected. These option tags and values are
-provisional extensions; the current PIV PQC drafts do not allocate them.
+`GENERATE ASYMMETRIC KEY PAIR` wraps the public key in `7F49`. Slot metadata
+uses `04` for the same contents. The inner tag is `88` for ML-KEM and `87`
+for ML-DSA, hybrid KEMs and composite signatures.
+
+For standalone ML-DSA (`E2`–`E4`), YubiKit's
+[`sign_external_mu`](https://github.com/Yubico/yubikey-manager/blob/1efbdce82fd4753a184cd7163e783505bc7d5997/crates/yubikit/src/piv.rs#L2169-L2190)
+sends `7C { 82 empty, 88 μ }`. The 64-byte FIPS 204 representative already
+binds the public key, domain, context and message. The applet cannot check
+those inputs independently. It uses randomized signing directly on μ and
+returns `7C { 82 signature }`. The slot's PIN and touch policies apply.
+A wrong length, duplicate field, message, context, prehash or hedging option
+in this request returns `6A80`. For composite algorithms (`EB`–`EE`), tag
+`88` remains the signing context. Hybrid KEMs and composite signatures are
+outside the Rust client's PIV key-type list at the linked revision.
+
+For message signing, the standalone ML-DSA context is optional and precedes
+the message. Composite ML-DSA requires its suite-specific prehash.
+For both signature families the virtual applet supports a one-byte prehash
+identifier in `8A` and a one-byte hedging policy in `89`. Values `01`, `02`
+and `03` select hedge preferred (default), hedge required and deterministic
+required respectively. The applet rejects duplicate, unknown and malformed
+fields. Standalone signing defaults to pure ML-DSA when `8A` is absent.
 Prehash `0` means pure ML-DSA. Nonzero identifiers are the final arc of the
 NIST hash OID: SHA-256/384/512 use `1`/`2`/`3`, SHA-224 uses `4`,
 SHA3-224/256/384/512 use `7`/`8`/`9`/`10`, and SHAKE128/256 use `11`/`12`
@@ -96,16 +106,38 @@ tests cover direct/multipart hash-specific calls and context boundaries.
 
 PIN and touch policies apply to both operations. Key generation and persistent
 restore are supported. The private `IMPORT KEY` command (`FE`, P1 = algorithm
-ID, P2 = slot) accepts private tag `09` containing the 32-byte ML-DSA seed
-or 64-byte ML-KEM seed, private tag `0A` containing the expanded FIPS 204/203
-private key, or both tags. Expanded lengths are 2,560/4,032/4,896 bytes for
+ID, P2 = slot) accepts a 32-byte ML-DSA seed in `09` or a 64-byte ML-KEM
+seed in `0A`. Extension tag `0B` accepts the expanded FIPS 204/203 private
+key alone or alongside the corresponding seed. Expanded lengths are 2,560/4,032/4,896 bytes for
 ML-DSA-44/65/87 and 1,632/2,400/3,168 bytes for ML-KEM-512/768/1024.
 The existing `AA` PIN-policy and `AB` touch-policy TLVs are optional.
 Duplicate components, malformed keys, and inconsistent seed/expanded pairs
 are rejected before replacing a slot, using software-key-core validation.
-For standalone ML-DSA and ML-KEM, tag `09` retains its seed-only meaning; expanded bytes belong in `0A`.
 Hybrid KEMs accept only tag `09` with their inseparable 32-byte seed. PKCS #8
 is not a native APDU encoding.
+
+The [YubiKit interoperability test](../crates/virtual-yubikey-core/tests/yubikit_piv.rs)
+runs in the workspace test suite on Linux and macOS. To run just this test
+from the repository root, use
+
+```sh
+cargo test --locked -p virtual-yubikey-core --test yubikit_piv
+```
+
+The test uses [`yubikit` 1.0.0-beta.1](https://crates.io/crates/yubikit/1.0.0-beta.1)
+with PC/SC and HID disabled. The client requires firmware 6.0.0 or newer
+for PQC generation and import, so the in-memory `DeviceProfile` reports
+`[6, 0, 0]`. The default 5.8.0 profile remains usable with pkcs11rs, which
+identifies virtual PQC support independently of version.
+
+For all six parameter sets the test exercises generation, seed import,
+metadata retrieval and private operations. It compares decapsulated secrets
+and verifies ordinary and external-μ signatures against the original message
+with empty and 255-byte contexts. It also checks rejection of changed
+messages and contexts. A separate OpenSSL check verified the 12 external-μ
+signatures for generated and imported ML-DSA-44/65/87 keys and rejected
+changed messages. The workspace test requires neither OpenSSL nor hardware.
+These checks do not qualify physical firmware or USB transport.
 
 Persistent keys retain the seed when available and otherwise the expanded
 private encoding, inside the existing protected state record. Both forms

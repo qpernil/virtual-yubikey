@@ -24,8 +24,10 @@ durable-state = { path = "../../../software-key-core/crates/durable-state" }
 
 [dev-dependencies]
 ed25519-dalek = "3.0.0"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
 signature = "3.0.0"
+yubikit = { version = "=1.0.0-beta.1", default-features = false }
 
 [lints]
 workspace = true

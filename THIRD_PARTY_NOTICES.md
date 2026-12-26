@@ -26,8 +26,10 @@ The exact dependency graph is recorded in `Cargo.lock`. Dependencies are
 obtained from crates.io and retain their own copyright and license notices.
 The locked graph includes MIT, Apache-2.0, BSD, BlueOak-1.0.0, Unicode-3.0,
 and compatible license combinations. The Linux worker also links the sibling
-MIT OR Apache-2.0 `display-backends` crate. No Yubico source package is linked
-or vendored by this repository.
+MIT OR Apache-2.0 `display-backends` crate. The PIV interoperability
+test uses Yubico's Apache-2.0 [`yubikit`](https://crates.io/crates/yubikit)
+crate as a development dependency. The worker and core library have no
+runtime dependency on it. No Yubico source is vendored.
 
 Redistributors should preserve applicable dependency notices and regenerate a
 license inventory from the exact locked dependency graph used for their build.

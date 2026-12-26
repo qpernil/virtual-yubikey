@@ -63,9 +63,12 @@ const INS_SET_RETRIES: u8 = yubikey_apdu::piv::SET_RETRIES.ins;
 const INS_RESET: u8 = yubikey_apdu::piv::RESET.ins;
 const INS_SET_MANAGEMENT_KEY: u8 = yubikey_apdu::piv::SET_MANAGEMENT_KEY.ins;
 const IMPORT_TAG_PQ_SEED: u32 = 0x09;
-const IMPORT_TAG_PQ_EXPANDED: u32 = 0x0a;
-// Provisional ML-DSA GENERAL AUTHENTICATE extensions; not allocated by SP 800-73.
-const AUTH_TAG_ML_DSA_CONTEXT: u32 = 0x88;
+const IMPORT_TAG_ML_KEM_SEED: u32 = 0x0a;
+const IMPORT_TAG_PQ_EXPANDED: u32 = 0x0b;
+const AUTH_TAG_ML_DSA_CONTEXT: u32 = 0x87;
+// P1 distinguishes standalone external μ from a composite signing context.
+const AUTH_TAG_ML_DSA_MU: u32 = 0x88;
+const AUTH_TAG_COMPOSITE_CONTEXT: u32 = 0x88;
 const AUTH_TAG_ML_DSA_HEDGE: u32 = 0x89;
 const AUTH_TAG_ML_DSA_PREHASH: u32 = 0x8a;
 
@@ -384,12 +387,10 @@ impl PivAlgorithm {
             Self::EccP256 | Self::EccP384 => Some(0x06),
             Self::Ed25519 => Some(0x07),
             Self::X25519 => Some(0x08),
+            Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(IMPORT_TAG_ML_KEM_SEED),
             Self::MlDsa44
             | Self::MlDsa65
             | Self::MlDsa87
-            | Self::MlKem512
-            | Self::MlKem768
-            | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
             | Self::CompositeMlDsa44P256
@@ -554,7 +555,7 @@ impl PivKey {
             SoftwarePrivateKey::MlKem(key)
                 if self.algorithm.ml_kem_parameter_set() == Some(key.parameter_set()) =>
             {
-                Ok(encode_tlv(0x87, &key.public_key()))
+                Ok(encode_tlv(0x88, &key.public_key()))
             }
             SoftwarePrivateKey::CompositeMlDsa(key)
                 if self.algorithm.composite_ml_dsa() == Some(key.construction()) =>
@@ -1543,27 +1544,21 @@ impl PivApplet {
         } else if algorithm.ml_dsa_parameter_set().is_some()
             || algorithm.ml_kem_parameter_set().is_some()
         {
-            // PIV identifies components explicitly; cryptographic validation
-            // and seed/expanded consistency belong to the shared key core.
+            // Each algorithm has its own seed tag. The expanded form is a
+            // separate extension so a seed is never inferred from key length.
+            let seed_tag = algorithm.import_tag().unwrap();
             if fields.is_empty()
                 || fields.len() > 4
-                || fields
+                || fields.iter().any(|(tag, _)| {
+                    *tag != seed_tag && !matches!(*tag, IMPORT_TAG_PQ_EXPANDED | 0xaa | 0xab)
+                })
+                || [seed_tag, IMPORT_TAG_PQ_EXPANDED]
                     .iter()
-                    .any(|(tag, _)| !matches!(*tag, 0x09 | 0x0a | 0xaa | 0xab))
-                || fields
-                    .iter()
-                    .filter(|(tag, _)| *tag == IMPORT_TAG_PQ_SEED)
-                    .count()
-                    > 1
-                || fields
-                    .iter()
-                    .filter(|(tag, _)| *tag == IMPORT_TAG_PQ_EXPANDED)
-                    .count()
-                    > 1
+                    .any(|wanted| fields.iter().filter(|(tag, _)| tag == wanted).count() > 1)
             {
                 return ResponseApdu::status(STATUS_INCORRECT_DATA);
             }
-            let seed = unique_field(&fields, IMPORT_TAG_PQ_SEED);
+            let seed = unique_field(&fields, seed_tag);
             let expanded = unique_field(&fields, IMPORT_TAG_PQ_EXPANDED);
             if let Some(parameters) = algorithm.ml_dsa_parameter_set() {
                 software_key_core::post_quantum::MlDsaPrivateKey::from_components(
@@ -1938,33 +1933,50 @@ impl PivApplet {
         let Some(fields) = decode_tlvs(dynamic) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
         };
-        let ml_dsa = key.algorithm.ml_dsa_parameter_set().is_some()
-            || key.algorithm.composite_ml_dsa().is_some();
+        let composite = key.algorithm.composite_ml_dsa().is_some();
+        let ml_dsa = key.algorithm.ml_dsa_parameter_set().is_some() || composite;
+        let context_tag = if composite {
+            AUTH_TAG_COMPOSITE_CONTEXT
+        } else {
+            AUTH_TAG_ML_DSA_CONTEXT
+        };
+        // External μ already incorporates the domain, context and message.
+        // Only the empty response field may accompany it.
+        let external_mu = key.algorithm.ml_dsa_parameter_set().is_some()
+            && fields.iter().any(|(tag, _)| *tag == AUTH_TAG_ML_DSA_MU);
+        let input_tag = if external_mu {
+            AUTH_TAG_ML_DSA_MU
+        } else if key.algorithm.ml_kem_parameter_set().is_some() {
+            0x86
+        } else {
+            0x81
+        };
         if fields.len() < 2
-            || fields.len() > if ml_dsa { 5 } else { 2 }
+            || fields.len() > if ml_dsa && !external_mu { 5 } else { 2 }
             || unique_field(&fields, 0x82) != Some(&[][..])
-            || (ml_dsa
-                && [
-                    AUTH_TAG_ML_DSA_CONTEXT,
-                    AUTH_TAG_ML_DSA_HEDGE,
-                    AUTH_TAG_ML_DSA_PREHASH,
-                ]
-                .iter()
-                .any(|tag| fields.iter().filter(|(field, _)| field == tag).count() > 1))
-            || fields.iter().any(|(tag, _)| {
-                !(matches!(*tag, 0x81 | 0x82 | 0x85)
+            || fields.iter().enumerate().any(|(i, (tag, _))| {
+                let allowed = *tag == 0x82
+                    || *tag == input_tag
+                    || (!ml_dsa && *tag == 0x85)
                     || (ml_dsa
-                        && matches!(
-                            *tag,
-                            AUTH_TAG_ML_DSA_CONTEXT
-                                | AUTH_TAG_ML_DSA_HEDGE
-                                | AUTH_TAG_ML_DSA_PREHASH
-                        )))
+                        && (*tag == context_tag
+                            || matches!(*tag, AUTH_TAG_ML_DSA_HEDGE | AUTH_TAG_ML_DSA_PREHASH)));
+                !allowed || fields[..i].iter().any(|(prior, _)| prior == tag)
             })
         {
             return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
         }
-        let context = unique_field(&fields, AUTH_TAG_ML_DSA_CONTEXT).unwrap_or_default();
+        let mu = if external_mu {
+            let Some(mu) = unique_field(&fields, input_tag)
+                .and_then(|value| <&[u8; 64]>::try_from(value).ok())
+            else {
+                return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
+            };
+            Some(mu)
+        } else {
+            None
+        };
+        let context = unique_field(&fields, context_tag).unwrap_or_default();
         if context.len() > 255 {
             return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
         }
@@ -1975,8 +1987,7 @@ impl PivApplet {
             _ => return ResponseApdu::status(STATUS_INCORRECT_DATA).into(),
         };
         let prehash = match unique_field(&fields, AUTH_TAG_ML_DSA_PREHASH) {
-            Some([0]) => None,
-            None if !ml_dsa => None,
+            None | Some([0]) => None,
             Some([id]) => match software_key_core::post_quantum::MlDsaPrehash::from_id(*id) {
                 Some(hash) => Some(hash),
                 None => return ResponseApdu::status(STATUS_INCORRECT_DATA).into(),
@@ -1994,7 +2005,7 @@ impl PivApplet {
         {
             return PivExchange::PresenceRequired(policy);
         }
-        let result = if let Some(input) = unique_field(&fields, 0x81) {
+        let result = if let Some(input) = unique_field(&fields, input_tag) {
             if prehash.is_some_and(|hash| input.len() != hash.digest_length()) {
                 return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
             }
@@ -2075,9 +2086,12 @@ impl PivApplet {
                     let SoftwareSigningKey::MlDsa(private_key) = private_key else {
                         return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
                     };
-                    match prehash {
-                        Some(hash) => private_key.sign_prehash(input, context, hash, randomization),
-                        None => private_key.sign(input, context, randomization),
+                    if let Some(mu) = mu {
+                        private_key.sign_external_mu(mu)
+                    } else if let Some(hash) = prehash {
+                        private_key.sign_prehash(input, context, hash, randomization)
+                    } else {
+                        private_key.sign(input, context, randomization)
                     }
                     .map_err(|_| ())
                 } else if key.algorithm == PivAlgorithm::Ed25519 {
@@ -2571,7 +2585,7 @@ mod tests {
                     encode_tlv(0x82, &[]),
                     encode_tlv(0x81, &digest),
                     encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[hash_id]),
-                    encode_tlv(AUTH_TAG_ML_DSA_CONTEXT, b"ctx"),
+                    encode_tlv(AUTH_TAG_COMPOSITE_CONTEXT, b"ctx"),
                     encode_tlv(AUTH_TAG_ML_DSA_HEDGE, &[3]),
                 ]
                 .concat(),
@@ -3925,6 +3939,79 @@ mod tests {
     }
 
     #[test]
+    fn external_mu_requires_exact_input_pin_and_touch() {
+        use software_key_core::post_quantum::{MlDsaPrehash, verify_ml_dsa};
+
+        let mut piv = PivApplet::new(29, [6, 0, 0]);
+        authenticate_management(
+            &mut piv,
+            ManagementAlgorithm::Aes192,
+            &FACTORY_MANAGEMENT_KEY,
+        );
+        let generate = encode_tlv(
+            0xac,
+            &[
+                encode_tlv(0x80, &[0xe2]),
+                encode_tlv(0xaa, &[PIN_POLICY_ALWAYS]),
+                encode_tlv(0xab, &[TOUCH_POLICY_ALWAYS]),
+            ]
+            .concat(),
+        );
+        let generated = piv.transmit(&command(INS_GENERATE_ASYMMETRIC, 0, 0x9c, &generate));
+        let public =
+            decode_exact_tlv(decode_exact_tlv(&generated.data, 0x7f49).unwrap(), 0x87).unwrap();
+        let shake256 = MlDsaPrehash::from_id(12).unwrap();
+        let tr = shake256.digest(public);
+        let mu = shake256.digest(&[tr.as_slice(), b"\x00\x03ctxmessage"].concat());
+        let request = |value: &[u8], extra: &[u8]| {
+            encode_tlv(
+                0x7c,
+                &[&[0x82, 0][..], &encode_tlv(0x88, value), extra].concat(),
+            )
+        };
+        let valid = request(&mu, &[]);
+        let sign = command(INS_AUTHENTICATE, 0xe2, 0x9c, &valid);
+        assert_eq!(piv.transmit(&sign).status, STATUS_SECURITY_NOT_SATISFIED);
+        assert_eq!(
+            piv.transmit(&command(INS_VERIFY, 0, REFERENCE_PIN, &FACTORY_PIN))
+                .status,
+            0x9000
+        );
+        for malformed in [
+            request(&mu[..63], &[]),
+            request(&[0; 65], &[]),
+            request(&mu, &encode_tlv(0x88, &mu)),
+            request(&mu, &[0x81, 0]),
+            request(&mu, &[0x87, 0]),
+            request(&mu, &[0x89, 1, 1]),
+            request(&mu, &[0x8a, 1, 0]),
+        ] {
+            assert_eq!(
+                piv.transmit(&command(INS_AUTHENTICATE, 0xe2, 0x9c, &malformed))
+                    .status,
+                STATUS_INCORRECT_DATA
+            );
+        }
+        assert!(matches!(
+            piv.exchange(&sign, PresenceAuthorization::Absent),
+            PivExchange::PresenceRequired(UserPresencePolicy::Always)
+        ));
+        let response = complete(piv.exchange(&sign, PresenceAuthorization::Granted));
+        assert_eq!(response.status, 0x9000);
+        let signature =
+            decode_exact_tlv(decode_exact_tlv(&response.data, 0x7c).unwrap(), 0x82).unwrap();
+        verify_ml_dsa(
+            MlDsaParameterSet::MlDsa44,
+            public,
+            b"message",
+            b"ctx",
+            signature,
+        )
+        .unwrap();
+        assert_eq!(piv.transmit(&sign).status, STATUS_SECURITY_NOT_SATISFIED);
+    }
+
+    #[test]
     fn ml_dsa_general_authenticate_accepts_context_and_hedging_options() {
         let mut piv = PivApplet::new(28, [5, 8, 0]);
         authenticate_management(
@@ -3953,6 +4040,45 @@ mod tests {
         let SoftwarePublicKey::MlDsa { public_key, .. } = key.public_key() else {
             unreachable!()
         };
+        // Literal YubiKit request: no hedge or prehash extension is needed.
+        let request = encode_tlv(
+            0x7c,
+            &[
+                encode_tlv(0x82, &[]),
+                encode_tlv(0x87, context),
+                encode_tlv(0x81, message),
+            ]
+            .concat(),
+        );
+        let response = piv.transmit(&command(INS_AUTHENTICATE, 0xe2, 0x9e, &request));
+        assert_eq!(response.status, 0x9000);
+        let signature =
+            decode_exact_tlv(decode_exact_tlv(&response.data, 0x7c).unwrap(), 0x82).unwrap();
+        software_key_core::post_quantum::verify_ml_dsa(
+            MlDsaParameterSet::MlDsa44,
+            &public_key,
+            message,
+            context,
+            signature,
+        )
+        .unwrap();
+        for invalid in [
+            encode_tlv(0x87, &[0; 256]),
+            [encode_tlv(0x87, context), encode_tlv(0x87, context)].concat(),
+            encode_tlv(0x88, &[0; 64]),
+            encode_tlv(0x86, &[0; 32]),
+            encode_tlv(0x81, message),
+        ] {
+            let request = encode_tlv(
+                0x7c,
+                &[encode_tlv(0x82, &[]), invalid, encode_tlv(0x81, message)].concat(),
+            );
+            assert_eq!(
+                piv.transmit(&command(INS_AUTHENTICATE, 0xe2, 0x9e, &request))
+                    .status,
+                STATUS_INCORRECT_DATA
+            );
+        }
         for hedge in [1, 2, 3] {
             let request = encode_tlv(
                 0x7c,
@@ -4217,12 +4343,12 @@ mod tests {
             let response = piv.transmit(&command(INS_GENERATE_ASYMMETRIC, 0, 0x9d, &generate));
             assert_eq!(response.status, 0x9000);
             let public =
-                decode_exact_tlv(decode_exact_tlv(&response.data, 0x7f49).unwrap(), 0x87).unwrap();
+                decode_exact_tlv(decode_exact_tlv(&response.data, 0x7f49).unwrap(), 0x88).unwrap();
             assert_eq!(public.len(), parameter_set.public_key_length());
             let (ciphertext, expected) = ml_kem_encapsulate(parameter_set, public).unwrap();
             let request = encode_tlv(
                 0x7c,
-                &[encode_tlv(0x82, &[]), encode_tlv(0x81, &ciphertext)].concat(),
+                &[encode_tlv(0x82, &[]), encode_tlv(0x86, &ciphertext)].concat(),
             );
             let response =
                 piv.transmit(&command(INS_AUTHENTICATE, algorithm as u8, 0x9d, &request));
@@ -4231,9 +4357,23 @@ mod tests {
                 decode_exact_tlv(decode_exact_tlv(&response.data, 0x7c).unwrap(), 0x82),
                 Some(expected.as_slice())
             );
+            let wrong_tag = encode_tlv(
+                0x7c,
+                &[encode_tlv(0x82, &[]), encode_tlv(0x81, &ciphertext)].concat(),
+            );
+            assert_eq!(
+                piv.transmit(&command(
+                    INS_AUTHENTICATE,
+                    algorithm as u8,
+                    0x9d,
+                    &wrong_tag
+                ))
+                .status,
+                STATUS_INCORRECT_DATA
+            );
             let malformed = encode_tlv(
                 0x7c,
-                &[encode_tlv(0x82, &[]), encode_tlv(0x81, &ciphertext[1..])].concat(),
+                &[encode_tlv(0x82, &[]), encode_tlv(0x86, &ciphertext[1..])].concat(),
             );
             assert_eq!(
                 piv.transmit(&command(
@@ -4304,6 +4444,7 @@ mod tests {
                     MlKemPrivateKey::from_seed(algorithm.ml_kem_parameter_set().unwrap(), [7; 64]);
                 (vec![7; 64], key.expanded_private_key(), key.public_key())
             };
+            let seed_tag = if seed.len() == 32 { 0x09 } else { 0x0a };
             for form in 0..3 {
                 let mut piv = PivApplet::new(26, [5, 8, 0]);
                 authenticate_management(
@@ -4313,10 +4454,10 @@ mod tests {
                 );
                 let mut fields = Vec::new();
                 if form != 1 {
-                    fields.extend(encode_tlv(IMPORT_TAG_PQ_SEED, &seed));
+                    fields.extend(encode_tlv(seed_tag, &seed));
                 }
                 if form != 0 {
-                    fields.extend(encode_tlv(IMPORT_TAG_PQ_EXPANDED, &expanded));
+                    fields.extend(encode_tlv(0x0b, &expanded));
                 }
                 fields.extend(encode_tlv(0xaa, &[PIN_POLICY_NEVER]));
                 assert_eq!(
@@ -4338,17 +4479,13 @@ mod tests {
                 other_seed[0] ^= 1;
                 for malformed in [
                     [
-                        encode_tlv(IMPORT_TAG_PQ_SEED, &other_seed),
-                        encode_tlv(IMPORT_TAG_PQ_EXPANDED, &expanded),
+                        encode_tlv(seed_tag, &other_seed),
+                        encode_tlv(0x0b, &expanded),
                     ]
                     .concat(),
-                    [
-                        encode_tlv(IMPORT_TAG_PQ_EXPANDED, &expanded),
-                        encode_tlv(IMPORT_TAG_PQ_EXPANDED, &expanded),
-                    ]
-                    .concat(),
-                    encode_tlv(IMPORT_TAG_PQ_EXPANDED, &expanded[..expanded.len() - 1]),
-                    encode_tlv(IMPORT_TAG_PQ_EXPANDED, &vec![0; expanded.len()]),
+                    [encode_tlv(0x0b, &expanded), encode_tlv(0x0b, &expanded)].concat(),
+                    encode_tlv(0x0b, &expanded[..expanded.len() - 1]),
+                    encode_tlv(0x0b, &vec![0; expanded.len()]),
                 ] {
                     assert_eq!(
                         piv.transmit(&command(INS_IMPORT_KEY, algorithm as u8, 0x9c, &malformed))
@@ -4364,12 +4501,7 @@ mod tests {
                     if let Some(parameters) = algorithm.ml_dsa_parameter_set() {
                         let request = encode_tlv(
                             0x7c,
-                            &[
-                                encode_tlv(0x82, &[]),
-                                encode_tlv(0x8a, &[0]),
-                                encode_tlv(0x81, b"expanded import"),
-                            ]
-                            .concat(),
+                            &[encode_tlv(0x82, &[]), encode_tlv(0x81, b"expanded import")].concat(),
                         );
                         let response = piv.transmit(&command(
                             INS_AUTHENTICATE,
@@ -4389,7 +4521,7 @@ mod tests {
                                 .unwrap();
                         let request = encode_tlv(
                             0x7c,
-                            &[encode_tlv(0x82, &[]), encode_tlv(0x81, &ciphertext)].concat(),
+                            &[encode_tlv(0x82, &[]), encode_tlv(0x86, &ciphertext)].concat(),
                         );
                         let response = piv.transmit(&command(
                             INS_AUTHENTICATE,
@@ -4431,10 +4563,11 @@ mod tests {
             let seed = [algorithm as u8; 64];
             let expected = MlKemPrivateKey::from_seed_slice(parameter_set, &seed).unwrap();
             for invalid in [
-                encode_tlv(IMPORT_TAG_PQ_SEED, &seed[..63]),
-                encode_tlv(IMPORT_TAG_PQ_SEED, &[algorithm as u8; 65]),
-                encode_tlv(IMPORT_TAG_PQ_SEED, &expected.expanded_private_key()),
+                encode_tlv(0x0a, &seed[..63]),
+                encode_tlv(0x0a, &[algorithm as u8; 65]),
+                encode_tlv(0x0a, &expected.expanded_private_key()),
                 encode_tlv(0x07, &seed),
+                encode_tlv(0x09, &seed),
             ] {
                 assert_eq!(
                     piv.transmit(&command(INS_IMPORT_KEY, algorithm as u8, 0x9d, &invalid))
@@ -4448,13 +4581,13 @@ mod tests {
                     INS_IMPORT_KEY,
                     algorithm as u8,
                     SLOT_ATTESTATION,
-                    &encode_tlv(IMPORT_TAG_PQ_SEED, &seed),
+                    &encode_tlv(0x0a, &seed),
                 ))
                 .status,
                 STATUS_INCORRECT_DATA
             );
             let request = [
-                encode_tlv(IMPORT_TAG_PQ_SEED, &seed),
+                encode_tlv(0x0a, &seed),
                 encode_tlv(0xaa, &[PIN_POLICY_NEVER]),
             ]
             .concat();
@@ -4469,14 +4602,14 @@ mod tests {
             assert_eq!(unique_field(&fields, 0x01), Some(&[algorithm as u8][..]));
             assert_eq!(unique_field(&fields, 0x03), Some(&[ORIGIN_IMPORTED][..]));
             assert_eq!(
-                decode_exact_tlv(unique_field(&fields, 0x04).unwrap(), 0x87),
+                decode_exact_tlv(unique_field(&fields, 0x04).unwrap(), 0x88),
                 Some(public_key.as_slice())
             );
             let (ciphertext, shared_secret) =
                 ml_kem_encapsulate(parameter_set, &public_key).unwrap();
             let decapsulation_request = encode_tlv(
                 0x7c,
-                &[encode_tlv(0x82, &[]), encode_tlv(0x81, &ciphertext)].concat(),
+                &[encode_tlv(0x82, &[]), encode_tlv(0x86, &ciphertext)].concat(),
             );
             let response = piv.transmit(&command(
                 INS_AUTHENTICATE,
