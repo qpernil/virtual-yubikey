@@ -2,7 +2,10 @@
 use ml_dsa::{
     EncodedVerifyingKey, MlDsaParams, Signature, VerifyingKey, signature::digest::Update,
 };
-use software_key_core::post_quantum::{MlKemParameterSet as Kem, ml_kem_encapsulate};
+use software_key_core::post_quantum::{
+    MlDsaParameterSet as Dsa, MlDsaPrehash, MlKemParameterSet as Kem, ml_kem_encapsulate,
+    verify_ml_dsa_prehash,
+};
 use virtual_yubikey_core::{DeviceProfile, VirtualYubiKey};
 use yubikit::{
     core::{Connection, Transport},
@@ -67,7 +70,7 @@ fn exercise_keys(import: PrivateKey, check: impl Fn(&mut PivSession<Card>, KeyTy
     check(&mut piv, kind, metadata.public_key);
 }
 
-fn signatures<P: MlDsaParams>(parameters: MlDsaParameterSet) {
+fn signatures<P: MlDsaParams>(parameters: MlDsaParameterSet, set: Dsa) {
     let import = MlDsaPrivateKey::new(parameters, vec![42; 32]).unwrap();
     exercise_keys(import.into(), |piv, kind, public| {
         let PublicKey::MlDsa(pk) = public else {
@@ -92,7 +95,23 @@ fn signatures<P: MlDsaParams>(parameters: MlDsaParameterSet) {
                     ctx,
                 )
                 .unwrap();
-            let external = piv.sign_external_mu(SLOT, kind, &mu).unwrap();
+            let mut streamed = set.message_mu(&pk.key, ctx).unwrap();
+            for chunk in message.chunks(5) {
+                streamed.update(chunk);
+            }
+            let streamed = streamed.finalize();
+            assert_eq!(streamed.as_slice(), mu.as_slice());
+            let external = piv.sign_external_mu(SLOT, kind, &streamed).unwrap();
+            let hash = MlDsaPrehash::from_id(1).unwrap();
+            let digest = hash.digest(message);
+            let hash_mu = set.prehash_mu(&pk.key, &digest, ctx, hash).unwrap();
+            let hashed = piv.sign_external_mu(SLOT, kind, &hash_mu).unwrap();
+            verify_ml_dsa_prehash(set, &pk.key, &digest, ctx, &hashed, hash).unwrap();
+            assert!(!vk.verify_with_context(
+                message,
+                ctx,
+                &Signature::<P>::try_from(hashed.as_slice()).unwrap()
+            ));
             for bytes in [direct, external] {
                 let signature = Signature::<P>::try_from(bytes.as_slice()).unwrap();
                 assert!(vk.verify_with_context(message, ctx, &signature));
@@ -105,17 +124,17 @@ fn signatures<P: MlDsaParams>(parameters: MlDsaParameterSet) {
 
 #[test]
 fn ml_dsa_44() {
-    signatures::<ml_dsa::MlDsa44>(MlDsaParameterSet::MlDsa44);
+    signatures::<ml_dsa::MlDsa44>(MlDsaParameterSet::MlDsa44, Dsa::MlDsa44);
 }
 
 #[test]
 fn ml_dsa_65() {
-    signatures::<ml_dsa::MlDsa65>(MlDsaParameterSet::MlDsa65);
+    signatures::<ml_dsa::MlDsa65>(MlDsaParameterSet::MlDsa65, Dsa::MlDsa65);
 }
 
 #[test]
 fn ml_dsa_87() {
-    signatures::<ml_dsa::MlDsa87>(MlDsaParameterSet::MlDsa87);
+    signatures::<ml_dsa::MlDsa87>(MlDsaParameterSet::MlDsa87, Dsa::MlDsa87);
 }
 
 #[test]

@@ -74,33 +74,39 @@ For standalone ML-DSA (`E2`–`E4`), YubiKit's
 [`sign_external_mu`](https://github.com/Yubico/yubikey-manager/blob/1efbdce82fd4753a184cd7163e783505bc7d5997/crates/yubikit/src/piv.rs#L2169-L2190)
 sends `7C { 82 empty, 88 μ }`. The 64-byte FIPS 204 representative already
 binds the public key, domain, context and message. The applet cannot check
-those inputs independently. It uses randomized signing directly on μ and
-returns `7C { 82 signature }`. The slot's PIN and touch policies apply.
-A wrong length, duplicate field, message, context, prehash or hedging option
-in this request returns `6A80`. For composite algorithms (`EB`–`EE`), tag
-`88` remains the signing context. Hybrid KEMs and composite signatures are
-outside the Rust client's PIV key-type list at the linked revision.
+those inputs independently. It signs μ directly with fresh randomness by
+default and returns `7C { 82 signature }`. The slot's PIN and touch policies
+apply. Wrong lengths, duplicate fields, a separate message or context with
+μ, and unknown fields including `8A` return `6A80`. For composite algorithms
+(`EB`–`EE`), tag `88` carries the signing context. Hybrid KEMs and composite
+signatures are outside the Rust client's PIV key-type list at the linked revision.
 
-For message signing, the standalone ML-DSA context is optional and precedes
-the message. Composite ML-DSA requires its suite-specific prehash.
-For both signature families the virtual applet supports a one-byte prehash
-identifier in `8A` and a one-byte hedging policy in `89`. Values `01`, `02`
-and `03` select hedge preferred (default), hedge required and deterministic
-required respectively. The applet rejects duplicate, unknown and malformed
-fields. Standalone signing defaults to pure ML-DSA when `8A` is absent.
-Prehash `0` means pure ML-DSA. Nonzero identifiers are the final arc of the
-NIST hash OID: SHA-256/384/512 use `1`/`2`/`3`, SHA-224 uses `4`,
-SHA3-224/256/384/512 use `7`/`8`/`9`/`10`, and SHAKE128/256 use `11`/`12`
-with 32/64-byte digests. Other identifiers and incorrect digest lengths are
-rejected. The caller performs hashing; the applet constructs the FIPS 204
-HashML-DSA domain separator, context, and DER hash OID. Tag `81` contains the
-message for pure mode or the digest for prehash mode, with length determined
-by TLV framing. Empty contexts are valid; 256-byte contexts are rejected.
+For pure ML-DSA the optional context in `87` precedes the message in `81`.
+Contexts range from 0 to 255 bytes. The virtual card accepts an optional
+one-byte hedging policy in `89` for message, external μ and composite signing.
+Values `01`, `02` and `03` select hedge preferred, hedge required and
+deterministic required respectively. External μ uses the randomized signer
+unless deterministic signing is requested. Standard YubiKit requests omit
+this option.
 
-A PKCS #11 caller can supply a digest with generic `CKM_HASH_ML_DSA`, or
+The pkcs11rs provider uses external μ for both pure and prehashed standalone
+ML-DSA. With the raw verification key and `H(x) = SHAKE256(x, 64 bytes)`,
+the two FIPS 204 representatives are
+
+```text
+Pure       μ = H(H(pk) || 00 || len(ctx) || ctx || message)
+HashML-DSA μ = H(H(pk) || 01 || len(ctx) || ctx || DER(hash OID) || digest)
+```
+
+The provider streams pure signing and verification with bounded memory.
+The applet signs only μ for these requests, regardless of message length.
+Direct message signing remains available to YubiKit and other clients.
+
+A PKCS #11 caller can supply a digest with generic `CKM_HASH_ML_DSA` or
 let the host module hash message parts with a hash-specific mechanism. Both
-use this same applet request; the applet receives the prehash identifier and
-digest. The shared-core [published KAT suite](https://github.com/qpernil/software-key-core/blob/main/docs/known-answer-tests.md)
+paths send the same external μ request. Use matching provider and applet
+versions for HashML-DSA and composite signing. Stored keys are unaffected.
+The shared-core [published KAT suite](https://github.com/qpernil/software-key-core/blob/main/docs/known-answer-tests.md)
 checks FIPS 203/204 across all three parameter sets. pkcs11rs embedded PIV
 tests cover direct/multipart hash-specific calls and context boundaries.
 
@@ -132,8 +138,9 @@ identifies virtual PQC support independently of version.
 
 For all six parameter sets the test exercises generation, seed import,
 metadata retrieval and private operations. It compares decapsulated secrets
-and verifies ordinary and external-μ signatures against the original message
-with empty and 255-byte contexts. It also checks rejection of changed
+and verifies pure ML-DSA signatures using both direct and external μ
+requests. It also verifies SHA-256 HashML-DSA through external μ. Both modes
+cover empty and 255-byte contexts. It also checks rejection of changed
 messages and contexts. A separate OpenSSL check verified the 12 external-μ
 signatures for generated and imported ML-DSA-44/65/87 keys and rejected
 changed messages. The workspace test requires neither OpenSSL nor hardware.
@@ -185,10 +192,10 @@ with named curve present and publicKey absent, or the 32-byte Ed25519 seed.
 The respective private lengths are 83, 96, 96, and 64 bytes. Persistence uses
 the same validated representation, retaining typed keys in zeroizing storage.
 
-Composite signing takes `7C { 82 empty, 8A prehash-id, 81 PH(M) }`, with the
-existing context `88` and hedging `89` fields. `EB` requires prehash `1`
-(SHA-256, 32 bytes). `EC`, `ED`, and `EE` require `3` (SHA-512, 64 bytes). Other
-selections and missing prehash fields are rejected. Contexts are limited to
+Composite signing takes `7C { 82 empty, 81 PH(M) }`, with optional context
+`88` and hedging `89` fields. The suite fixes PH(M) to SHA-256 (32 bytes)
+for `EB` and SHA-512 (64 bytes) for `EC`, `ED`, and `EE`. The applet rejects
+incorrect digest lengths and separate hash identifiers. Contexts are limited to
 255 bytes. The applet constructs the RFC representative and performs both
 private signatures internally, returning `7C { 82 composite-signature }`.
 The signature contains fixed-width ML-DSA followed by variable-length DER ECDSA
@@ -199,7 +206,7 @@ components.
 Generated composite keys can be attested using the standard SPKI OIDs
 `1.3.6.1.5.5.7.6.40`, `.46`, `.49`, and `.39`. Imported keys cannot claim generated-key
 attestation. Composite keys cannot serve as F9 attestation issuers. Tests cover
-generation, private import, context-bound signing, missing-prehash rejection,
+generation, private import, context-bound signing, digest length checks,
 persistence and generated-key attestation. Shared-core tests use the published
 RFC signatures, encodings and certificates; PKCS11RS runs the matching provider
 matrix through APDUs.

@@ -70,7 +70,6 @@ const AUTH_TAG_ML_DSA_CONTEXT: u32 = 0x87;
 const AUTH_TAG_ML_DSA_MU: u32 = 0x88;
 const AUTH_TAG_COMPOSITE_CONTEXT: u32 = 0x88;
 const AUTH_TAG_ML_DSA_HEDGE: u32 = 0x89;
-const AUTH_TAG_ML_DSA_PREHASH: u32 = 0x8a;
 
 const REFERENCE_PIN: u8 = 0x80;
 const REFERENCE_PUK: u8 = 0x81;
@@ -1941,7 +1940,7 @@ impl PivApplet {
             AUTH_TAG_ML_DSA_CONTEXT
         };
         // External μ already incorporates the domain, context and message.
-        // Only the empty response field may accompany it.
+        // The virtual hedging option is independent of those inputs.
         let external_mu = key.algorithm.ml_dsa_parameter_set().is_some()
             && fields.iter().any(|(tag, _)| *tag == AUTH_TAG_ML_DSA_MU);
         let input_tag = if external_mu {
@@ -1952,15 +1951,14 @@ impl PivApplet {
             0x81
         };
         if fields.len() < 2
-            || fields.len() > if ml_dsa && !external_mu { 5 } else { 2 }
+            || (!ml_dsa && fields.len() > 2)
             || unique_field(&fields, 0x82) != Some(&[][..])
             || fields.iter().enumerate().any(|(i, (tag, _))| {
                 let allowed = *tag == 0x82
                     || *tag == input_tag
                     || (!ml_dsa && *tag == 0x85)
-                    || (ml_dsa
-                        && (*tag == context_tag
-                            || matches!(*tag, AUTH_TAG_ML_DSA_HEDGE | AUTH_TAG_ML_DSA_PREHASH)));
+                    || (ml_dsa && *tag == AUTH_TAG_ML_DSA_HEDGE)
+                    || (ml_dsa && !external_mu && *tag == context_tag);
                 !allowed || fields[..i].iter().any(|(prior, _)| prior == tag)
             })
         {
@@ -1986,14 +1984,6 @@ impl PivApplet {
             Some([3]) => MlDsaRandomization::Deterministic,
             _ => return ResponseApdu::status(STATUS_INCORRECT_DATA).into(),
         };
-        let prehash = match unique_field(&fields, AUTH_TAG_ML_DSA_PREHASH) {
-            None | Some([0]) => None,
-            Some([id]) => match software_key_core::post_quantum::MlDsaPrehash::from_id(*id) {
-                Some(hash) => Some(hash),
-                None => return ResponseApdu::status(STATUS_INCORRECT_DATA).into(),
-            },
-            _ => return ResponseApdu::status(STATUS_INCORRECT_DATA).into(),
-        };
         let presence_policy = match key.touch_policy {
             TOUCH_POLICY_NEVER => None,
             TOUCH_POLICY_ALWAYS => Some(UserPresencePolicy::Always),
@@ -2006,9 +1996,6 @@ impl PivApplet {
             return PivExchange::PresenceRequired(policy);
         }
         let result = if let Some(input) = unique_field(&fields, input_tag) {
-            if prehash.is_some_and(|hash| input.len() != hash.digest_length()) {
-                return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
-            }
             let invalid_length = match key.algorithm {
                 PivAlgorithm::Rsa1024
                 | PivAlgorithm::Rsa2048
@@ -2040,15 +2027,7 @@ impl PivApplet {
             if invalid_length {
                 return ResponseApdu::status(STATUS_WRONG_LENGTH).into();
             }
-            if let Some(suite) = key.algorithm.composite_ml_dsa() {
-                let expected = if suite == CompositeMlDsaConstruction::MlDsa44P256 {
-                    1
-                } else {
-                    3
-                };
-                if prehash.map(|hash| hash.id()) != Some(expected) {
-                    return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
-                }
+            if composite {
                 let SoftwarePrivateKey::CompositeMlDsa(private_key) = &key.private_key else {
                     return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
                 };
@@ -2087,9 +2066,11 @@ impl PivApplet {
                         return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
                     };
                     if let Some(mu) = mu {
-                        private_key.sign_external_mu(mu)
-                    } else if let Some(hash) = prehash {
-                        private_key.sign_prehash(input, context, hash, randomization)
+                        if randomization == MlDsaRandomization::Deterministic {
+                            Ok(private_key.sign_external_mu_deterministic(mu))
+                        } else {
+                            private_key.sign_external_mu(mu)
+                        }
                     } else {
                         private_key.sign(input, context, randomization)
                     }
@@ -2574,17 +2555,11 @@ mod tests {
                 .to_vec();
             assert_eq!(public.len(), suite.public_key_length());
             let digest = suite.prehash().digest(b"composite PIV lifecycle");
-            let hash_id = if algorithm == PivAlgorithm::CompositeMlDsa44P256 {
-                1
-            } else {
-                3
-            };
             let request = encode_tlv(
                 0x7c,
                 &[
                     encode_tlv(0x82, &[]),
                     encode_tlv(0x81, &digest),
-                    encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[hash_id]),
                     encode_tlv(AUTH_TAG_COMPOSITE_CONTEXT, b"ctx"),
                     encode_tlv(AUTH_TAG_ML_DSA_HEDGE, &[3]),
                 ]
@@ -2643,21 +2618,22 @@ mod tests {
                 decode_exact_tlv(unique_field(&fields, 0x04).unwrap(), 0x87).unwrap(),
                 key.public_key()
             );
-            let missing_hash = encode_tlv(
-                0x7c,
-                &[encode_tlv(0x82, &[]), encode_tlv(0x81, &digest)].concat(),
-            );
-            assert_eq!(
-                restored
-                    .transmit(&command(
-                        INS_AUTHENTICATE,
-                        algorithm as u8,
-                        0x9e,
-                        &missing_hash
-                    ))
-                    .status,
-                STATUS_INCORRECT_DATA
-            );
+            for (input, extra, status) in [
+                (digest.as_slice(), &[][..], 0x9000),
+                (&digest[1..], &[][..], STATUS_WRONG_LENGTH),
+                (digest.as_slice(), &[0x8a, 1, 1][..], STATUS_INCORRECT_DATA),
+            ] {
+                let request = encode_tlv(
+                    0x7c,
+                    &[&[0x82, 0][..], &encode_tlv(0x81, input), extra].concat(),
+                );
+                assert_eq!(
+                    restored
+                        .transmit(&command(INS_AUTHENTICATE, algorithm as u8, 0x9e, &request))
+                        .status,
+                    status
+                );
+            }
         }
     }
 
@@ -3883,12 +3859,7 @@ mod tests {
             let message = b"PIV ML-DSA signs a message, not a prehash";
             let request = encode_tlv(
                 0x7c,
-                &[
-                    encode_tlv(0x82, &[]),
-                    encode_tlv(0x81, message),
-                    encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[0]),
-                ]
-                .concat(),
+                &[encode_tlv(0x82, &[]), encode_tlv(0x81, message)].concat(),
             );
             let response =
                 piv.transmit(&command(INS_AUTHENTICATE, algorithm as u8, 0x9e, &request));
@@ -3983,7 +3954,8 @@ mod tests {
             request(&mu, &encode_tlv(0x88, &mu)),
             request(&mu, &[0x81, 0]),
             request(&mu, &[0x87, 0]),
-            request(&mu, &[0x89, 1, 1]),
+            request(&mu, &[0x89, 1, 4]),
+            request(&mu, &[0x89, 1, 2, 0x89, 1, 3]),
             request(&mu, &[0x8a, 1, 0]),
         ] {
             assert_eq!(
@@ -4040,7 +4012,7 @@ mod tests {
         let SoftwarePublicKey::MlDsa { public_key, .. } = key.public_key() else {
             unreachable!()
         };
-        // Literal YubiKit request: no hedge or prehash extension is needed.
+        // Literal YubiKit message signing request.
         let request = encode_tlv(
             0x7c,
             &[
@@ -4063,6 +4035,8 @@ mod tests {
         )
         .unwrap();
         for invalid in [
+            encode_tlv(0x8a, &[0]),
+            encode_tlv(0x8a, &[1]),
             encode_tlv(0x87, &[0; 256]),
             [encode_tlv(0x87, context), encode_tlv(0x87, context)].concat(),
             encode_tlv(0x88, &[0; 64]),
@@ -4087,7 +4061,6 @@ mod tests {
                     encode_tlv(0x81, message),
                     encode_tlv(AUTH_TAG_ML_DSA_CONTEXT, context),
                     encode_tlv(AUTH_TAG_ML_DSA_HEDGE, &[hedge]),
-                    encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[0]),
                 ]
                 .concat(),
             );
@@ -4112,17 +4085,13 @@ mod tests {
         for id in [1, 2, 3, 4, 7, 8, 9, 10, 11, 12] {
             let hash = software_key_core::post_quantum::MlDsaPrehash::from_id(id).unwrap();
             let digest = vec![0x42; hash.digest_length()];
-            for hedge in [1, 2, 3] {
+            let mu = MlDsaParameterSet::MlDsa44
+                .prehash_mu(&public_key, &digest, context, hash)
+                .unwrap();
+            for extra in [&[][..], &[0x89, 1, 2], &[0x89, 1, 3]] {
                 let request = encode_tlv(
                     0x7c,
-                    &[
-                        encode_tlv(0x82, &[]),
-                        encode_tlv(0x81, &digest),
-                        encode_tlv(AUTH_TAG_ML_DSA_CONTEXT, context),
-                        encode_tlv(AUTH_TAG_ML_DSA_HEDGE, &[hedge]),
-                        encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[id]),
-                    ]
-                    .concat(),
+                    &[&[0x82, 0][..], extra, &encode_tlv(0x88, &mu)].concat(),
                 );
                 let response = piv.transmit(&command(
                     INS_AUTHENTICATE,
@@ -4143,25 +4112,6 @@ mod tests {
                     hash,
                 )
                 .unwrap();
-                let short = encode_tlv(
-                    0x7c,
-                    &[
-                        encode_tlv(0x82, &[]),
-                        encode_tlv(0x81, &digest[..digest.len() - 1]),
-                        encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[id]),
-                    ]
-                    .concat(),
-                );
-                assert_eq!(
-                    piv.transmit(&command(
-                        INS_AUTHENTICATE,
-                        PivAlgorithm::MlDsa44 as u8,
-                        0x9e,
-                        &short
-                    ))
-                    .status,
-                    STATUS_INCORRECT_DATA
-                );
             }
         }
         let invalid = encode_tlv(
@@ -4253,12 +4203,7 @@ mod tests {
             let message = b"imported PIV ML-DSA key";
             let signing_request = encode_tlv(
                 0x7c,
-                &[
-                    encode_tlv(0x82, &[]),
-                    encode_tlv(0x81, message),
-                    encode_tlv(AUTH_TAG_ML_DSA_PREHASH, &[0]),
-                ]
-                .concat(),
+                &[encode_tlv(0x82, &[]), encode_tlv(0x81, message)].concat(),
             );
             let response = piv.transmit(&command(
                 INS_AUTHENTICATE,

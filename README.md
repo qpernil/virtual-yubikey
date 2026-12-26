@@ -180,7 +180,9 @@ ML-DSA-44/65/87, ML-KEM-512/768/1024, and concrete hybrid PQ/T KEM key generatio
 import and seed/expanded/combined standalone PQC import, metadata, signing, raw RSA private operations,
 ECDH/X25519 agreement, ML-KEM and hybrid-KEM decapsulation, and key move/delete. Reads of the
 four biometric and printed-information objects enforce PIV PIN verification.
-Standalone ML-DSA supports message, HashML-DSA and external-μ signing.
+Standalone ML-DSA signs messages or 64-byte external μ values. For
+HashML-DSA the host computes μ from the public key, context, hash algorithm
+and digest. The PIV applet performs the private signing operation.
 Standalone ML-DSA/ML-KEM imports and persistence share software-key-core
 validation with the PKCS #11 software token and virtual YubiHSM. PIV import
 uses YubiKit seed tags `09` (ML-DSA) and `0A` (ML-KEM). Extension tag `0B`
