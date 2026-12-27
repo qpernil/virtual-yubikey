@@ -89,9 +89,25 @@ enum Algorithm {
     Ed25519,
     X25519,
 }
+fn rsa_attributes(bits: u16) -> Vec<u8> {
+    let [high, low] = bits.to_be_bytes();
+    vec![1, high, low, 0, 17, 0]
+}
+
+// Firmware 5.7.4 accepts a 32-bit field for 65537 but reports its 17 significant bits.
+// Normalize both incoming writes and saved slots before comparing attributes.
+fn parse_attributes(attributes: &[u8], index: usize) -> Result<(Algorithm, Vec<u8>)> {
+    let alg = algorithm(attributes, index)?;
+    let canonical = match alg {
+        Algorithm::Rsa(bits) => rsa_attributes(bits as u16),
+        _ => attributes.to_vec(),
+    };
+    Ok((alg, canonical))
+}
+
 fn algorithm(attributes: &[u8], index: usize) -> Result<Algorithm> {
     if attributes.first() == Some(&1) {
-        if attributes.len() != 6 || attributes[3..] != [0, 32, 0] {
+        if !matches!(attributes, [1, _, _, 0, 17 | 32, 0]) {
             return Err(0x6a80);
         }
         let bits = usize::from(u16::from_be_bytes([attributes[1], attributes[2]]));
@@ -118,6 +134,10 @@ fn algorithm(attributes: &[u8], index: usize) -> Result<Algorithm> {
         }
     }
     Err(0x6a80)
+}
+fn rsa_integer(bytes: &[u8]) -> Result<&[u8]> {
+    let first = bytes.iter().position(|&b| b != 0).ok_or(0x6a80u16)?;
+    Ok(&bytes[first..])
 }
 fn curves() -> [(EcCurve, &'static [u8]); 7] {
     [
@@ -203,7 +223,7 @@ struct Slot {
 impl Slot {
     fn new() -> Self {
         Self {
-            attributes: vec![1, 8, 0, 0, 32, 0],
+            attributes: rsa_attributes(2048),
             key: None,
             status: 0,
             certificate: Vec::new(),
@@ -484,8 +504,9 @@ impl OpenPgp {
         match tag {
             0xc1..=0xc3 => {
                 let i = usize::from(tag - 0xc1);
-                algorithm(data, i)?;
-                if self.slots[i].attributes != data {
+                let (_, attributes) = parse_attributes(data, i)?;
+                if self.slots[i].attributes != attributes {
+                    self.slots[i].attributes = attributes;
                     self.slots[i].key = None;
                     self.slots[i].status = 0;
                     self.slots[i].certificate.clear();
@@ -493,7 +514,6 @@ impl OpenPgp {
                         self.counter = 0;
                     }
                 }
-                self.slots[i].attributes = data.to_vec();
             }
             0xc4 => {
                 if data.len() != 1 || data[0] > 1 {
@@ -592,16 +612,16 @@ impl OpenPgp {
         }
         let alg = algorithm(&self.slots[i].attributes, i)?;
         let key = if let Algorithm::Rsa(bits) = alg {
-            if parts.len() != 3
-                || parts.keys().copied().collect::<Vec<_>>() != [0x91, 0x92, 0x93]
-                || parts[&0x91].len() != 4
-                || parts[&0x92].len() != bits / 16
-                || parts[&0x93].len() != bits / 16
-            {
+            if !parts.keys().copied().eq([0x91, 0x92, 0x93]) {
                 return Err(0x6a80);
             }
-            let key = SoftwareSigningKey::from_rsa_primes(parts[&0x92], parts[&0x93], parts[&0x91])
-                .map_err(|_| 0x6a80u16)?;
+            let e = rsa_integer(parts[&0x91])?;
+            let p = rsa_integer(parts[&0x92])?;
+            let q = rsa_integer(parts[&0x93])?;
+            if e != [1, 0, 1] || p.len() != bits / 16 || q.len() != bits / 16 {
+                return Err(0x6a80);
+            }
+            let key = SoftwareSigningKey::from_rsa_primes(p, q, e).map_err(|_| 0x6a80u16)?;
             if key.key_kind() != (KeyKind::Rsa { modulus_bits: bits }) {
                 return Err(0x6a80);
             }
@@ -822,10 +842,7 @@ fn supported_attributes(index: usize) -> Vec<Vec<u8>> {
     // Match firmware 5.7.4 discovery; intermediate sizes are accepted via attributes.
     let mut attrs: Vec<_> = [2048u16, 3072, 4096]
         .into_iter()
-        .map(|bits| {
-            let [a, b] = bits.to_be_bytes();
-            vec![1, a, b, 0, 32, 0]
-        })
+        .map(rsa_attributes)
         .collect();
     for (_, oid) in curves() {
         let mut attr = vec![if index == 1 { 0x12 } else { 0x13 }];
@@ -1018,9 +1035,10 @@ impl OpenPgp {
             if d.array().ok() != Some(Some(5)) {
                 return Err("invalid OpenPGP slot");
             }
-            slot.attributes = d.bytes().map_err(|_| "invalid OpenPGP algorithm")?.to_vec();
-            let alg =
-                algorithm(&slot.attributes, i).map_err(|_| "unsupported OpenPGP algorithm")?;
+            let (alg, attributes) =
+                parse_attributes(d.bytes().map_err(|_| "invalid OpenPGP algorithm")?, i)
+                    .map_err(|_| "unsupported OpenPGP algorithm")?;
+            slot.attributes = attributes;
             slot.status = d.u8().map_err(|_| "invalid OpenPGP key status")?;
             slot.certificate = d
                 .bytes()
@@ -1300,23 +1318,45 @@ mod tests {
         let attributes = parse_tlvs(outer[0].1).unwrap();
         admin(&mut state);
         for tag in [0xc1, 0xc2, 0xc3] {
-            let sizes: Vec<_> = attributes
+            let rsa: Vec<_> = attributes
                 .iter()
                 .filter(|(t, a)| *t == tag && a[0] == 1)
-                .map(|(_, a)| u16::from_be_bytes([a[1], a[2]]))
+                .map(|(_, a)| *a)
                 .collect();
-            assert_eq!(sizes, [2048, 3072, 4096]);
+            assert_eq!(
+                rsa,
+                [
+                    [1, 8, 0, 0, 17, 0],
+                    [1, 12, 0, 0, 17, 0],
+                    [1, 16, 0, 0, 17, 0],
+                ]
+            );
             assert_eq!(
                 send(&mut state, 0xca, 0, tag as u8, &[]).data,
-                [1, 8, 0, 0, 32, 0]
+                [1, 8, 0, 0, 17, 0]
             );
-            for bits in (2048u16..=4096).step_by(256) {
-                let [a, b] = bits.to_be_bytes();
-                let value = [1, a, b, 0, 32, 0];
-                assert_eq!(send(&mut state, 0xda, 0, tag as u8, &value).status, 0x9000);
-                assert_eq!(send(&mut state, 0xca, 0, tag as u8, &[]).data, value);
+            for width in [17, 32] {
+                for bits in (2048u16..=4096).step_by(256) {
+                    let [a, b] = bits.to_be_bytes();
+                    let value = [1, a, b, 0, width, 0];
+                    assert_eq!(send(&mut state, 0xda, 0, tag as u8, &value).status, 0x9000);
+                    assert_eq!(
+                        send(&mut state, 0xca, 0, tag as u8, &[]).data,
+                        [1, a, b, 0, 17, 0]
+                    );
+                }
             }
             let before = state.persistent_state().unwrap();
+            for value in [
+                &[1, 8, 0, 0, 17][..],
+                &[1, 8, 0, 0, 17, 0, 0],
+                &[1, 8, 0, 0, 16, 0],
+                &[1, 8, 0, 1, 17, 0],
+                &[1, 8, 0, 0, 17, 1],
+            ] {
+                assert_eq!(send(&mut state, 0xda, 0, tag as u8, value).status, 0x6a80);
+                assert_eq!(state.persistent_state().unwrap(), before);
+            }
             for bits in [
                 0u16,
                 768,
@@ -1348,6 +1388,44 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn rsa_attribute_normalization_preserves_keys_until_the_algorithm_changes() {
+        let mut state = OpenPgp::new(12345678, [5, 8, 0]);
+        admin(&mut state);
+        let public = send(&mut state, 0x47, 0x80, 0, &[0xb6, 0]);
+        assert_eq!(public.status, 0x9000);
+        state.slots[0].certificate = vec![1, 2, 3];
+        state.counter = 7;
+        let canonical = state.persistent_state().unwrap();
+        let padded = [1, 8, 0, 0, 32, 0];
+        assert_eq!(send(&mut state, 0xda, 0, 0xc1, &padded).status, 0x9000);
+        assert_eq!(state.persistent_state().unwrap(), canonical);
+
+        // A schema-1 record written with the old exponent width must retain the key.
+        state.slots[0].attributes = padded.to_vec();
+        let mut state =
+            OpenPgp::from_persistent_state(12345678, [5, 8, 0], &state.persistent_state().unwrap())
+                .unwrap();
+        assert_eq!(state.persistent_state().unwrap(), canonical);
+        assert_eq!(
+            send(&mut state, 0x47, 0x81, 0, &[0xb6, 0]).data,
+            public.data
+        );
+
+        // YubiKit deletes a key by switching to RSA-4096 and back to RSA-2048.
+        admin(&mut state);
+        for high in [16, 8] {
+            assert_eq!(
+                send(&mut state, 0xda, 0, 0xc1, &[1, high, 0, 0, 17, 0]).status,
+                0x9000
+            );
+        }
+        assert_eq!(send(&mut state, 0x47, 0x81, 0, &[0xb6, 0]).status, 0x6a88);
+        assert_eq!(state.slots[0].status, 0);
+        assert!(state.slots[0].certificate.is_empty());
+        assert_eq!(state.counter, 0);
+    }
+
     fn rsa_sign_decipher_and_import_match_public_key_operations(bits: u16) {
         let mut state = OpenPgp::new(12345678, [5, 8, 0]);
         admin(&mut state);
@@ -1378,42 +1456,48 @@ mod tests {
             )
             .unwrap();
         let components = key.rsa_private_components().unwrap();
-        let prime_length = usize::from(bits) / 16;
-        let mut description = vec![0x91, 4];
-        for tag in [0x92, 0x93] {
-            let component = tlv(tag, &vec![0; prime_length]);
-            description.extend_from_slice(&component[..component.len() - prime_length]);
-        }
-        let mut private = Zeroizing::new(vec![0, 1, 0, 1]);
-        for prime in [&components[1], &components[2]] {
-            private.extend(vec![0; prime_length - prime.len()]);
-            private.extend(prime.as_slice());
-        }
-        let mut body = Zeroizing::new(vec![0xa4, 0]);
-        body.extend(tlv(0x7f48, &description));
-        body.extend(tlv(0x5f48, &private));
-        let import = tlv(0x4d, &body);
-        assert_eq!(send(&mut state, 0xdb, 0x3f, 0xff, &import).status, 0x9000);
+        let import = |slot, e_tag, e: &[u8], padding: usize| {
+            let mut description = vec![e_tag, e.len() as u8];
+            let mut private = Zeroizing::new(e.to_vec());
+            for (tag, prime) in [(0x92, &components[1]), (0x93, &components[2])] {
+                let len = padding + prime.len();
+                let component = tlv(tag, &vec![0; len]);
+                description.extend_from_slice(&component[..component.len() - len]);
+                private.extend(std::iter::repeat_n(0, padding));
+                private.extend_from_slice(prime);
+            }
+            let mut body = Zeroizing::new(vec![slot, 0]);
+            body.extend(tlv(0x7f48, &description));
+            body.extend(tlv(0x5f48, &private));
+            Zeroizing::new(tlv(0x4d, &body))
+        };
+        let auth_import = import(0xa4, 0x91, &[1, 0, 1], 0);
+        assert_eq!(
+            send(&mut state, 0xdb, 0x3f, 0xff, &auth_import).status,
+            0x9000
+        );
         assert_eq!(state.slots[2].status, 2);
         assert_eq!(
             state.slots[2].key.as_ref().unwrap().public(),
             state.slots[0].key.as_ref().unwrap().public()
         );
-        description[0] = 0x92;
-        body = Zeroizing::new(vec![0xa4, 0]);
-        body.extend(tlv(0x7f48, &description));
-        body.extend(tlv(0x5f48, &private));
-        assert_eq!(
-            send(&mut state, 0xdb, 0x3f, 0xff, &tlv(0x4d, &body)).status,
-            0x6a80
-        );
-        // Import the same generated key into the independent decipher slot;
-        // one key generation per size keeps this crypto matrix affordable.
-        let mut decipher_import = import.clone();
-        let mut header = decipher_import.as_slice();
-        let (_, _) = super::header(&mut header).unwrap();
-        let outer_header_len = decipher_import.len() - header.len();
-        decipher_import[outer_header_len] = 0xb8;
+        if bits == 2048 {
+            let canonical = state.persistent_state().unwrap();
+            let padded = import(0xa4, 0x91, &[0, 0, 0, 0, 0, 1, 0, 1], 2);
+            assert_eq!(send(&mut state, 0xdb, 0x3f, 0xff, &padded).status, 0x9000);
+            assert_eq!(state.persistent_state().unwrap(), canonical);
+            for invalid in [
+                import(0xa4, 0x92, &[1, 0, 1], 0),
+                import(0xa4, 0x91, &[], 0),
+                import(0xa4, 0x91, &[0; 4], 0),
+                import(0xa4, 0x91, &[1, 1, 0, 1], 0),
+            ] {
+                assert_eq!(send(&mut state, 0xdb, 0x3f, 0xff, &invalid).status, 0x6a80);
+                assert_eq!(state.persistent_state().unwrap(), canonical);
+            }
+        }
+        // Import the same key with a four-byte exponent into the decipher slot.
+        let decipher_import = import(0xb8, 0x91, &[0, 1, 0, 1], 0);
         assert_eq!(
             send(&mut state, 0xdb, 0x3f, 0xff, &decipher_import).status,
             0x9000

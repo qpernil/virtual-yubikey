@@ -28,7 +28,17 @@ running firmware 5.7.4. Like that hardware, algorithm information (`FA`) adverti
 intermediate sizes. Factory slots default to RSA 2048. Device firmware and host
 SDK allowlists can impose different limits.
 
-RSA import uses the advertised standard `e,p,q` format, with a 32-bit exponent.
+RSA attributes advertise the 17 significant bits of public exponent 65537.
+For RSA 2048 the six bytes are `01 08 00 00 11 00`. The applet accepts both
+17-bit and 32-bit exponent lengths in `C1`, `C2` and `C3` and reports 17 bits
+in both slot readback and `FA`. It normalizes writes and saved attributes before
+comparing them. An equivalent write preserves the key, certificate and signature
+counter. Changing the modulus size clears the slot, which allows YubiKit to
+delete a key by selecting RSA 4096 and then RSA 2048.
+
+RSA import uses the standard `e,p,q` format. The applet strips leading zero
+octets from unsigned big-endian components before validation. The exponent
+must encode 65537 (`01 00 01`) and each prime must have half the modulus width.
 ECC import accepts a private scalar and optional matching public key. Changing
 algorithm attributes invalidates a key that no longer matches; generating or
 importing a signature key resets its signature counter. Failed imports leave
@@ -95,6 +105,19 @@ Live USB CCID qualification includes successful `gpg --card-status` and
 remain a separate acceptance boundary from the transport/emulator tests.
 
 ## Physical RSA qualification
+
+Firmware 5.2.4 and 5.7.4 both advertise only 17-bit RSA exponent lengths
+in `FA` and report 17 bits in `6E → 73 → C1/C2/C3`. On firmware 5.7.4,
+all three empty slots accepted 32-bit exponent lengths for RSA 2048, 3072
+and 4096 and returned the requested modulus size with a 17-bit exponent.
+
+For RSA 2048 imports in the authentication slot, a YubiKey 5C Nano running
+5.7.4 accepted exponent `01 00 01` and returned the expected modulus and
+exponent. The same key with a padded exponent `00 01 00 01` returned `6A80`.
+Valid keys with exponents 3, 17, 257, 65535, 65539, 131071, 131073 and
+16777259 also returned `6A80`, including the two other 17-bit values.
+The emulator accepts leading zero octets for compatibility with clients
+that pad RSA components.
 
 Direct APDU tests on a YubiKey 5 NFC with firmware 5.7.4 verified the following:
 
