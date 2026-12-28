@@ -1772,22 +1772,18 @@ impl PivApplet {
         let Some((puk, new_pin)) = split_reference_change(request) else {
             return ResponseApdu::status(STATUS_WRONG_LENGTH);
         };
+        // YubiKit uses two empty padded fields to exhaust the PUK before reset.
+        self.persistent_change = true;
+        if let Err(status) = self.puk.verify(puk) {
+            return ResponseApdu::status(status);
+        }
         let Some(new_pin) = validate_pin_value(new_pin) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
-        match self.puk.verify(puk) {
-            Ok(()) => {
-                self.pin.replace(new_pin);
-                self.pin_verified = false;
-                self.pin_always_armed = false;
-                self.persistent_change = true;
-                ResponseApdu::success(Vec::new())
-            }
-            Err(status) => {
-                self.persistent_change = true;
-                ResponseApdu::status(status)
-            }
-        }
+        self.pin.replace(new_pin);
+        self.pin_verified = false;
+        self.pin_always_armed = false;
+        ResponseApdu::success(Vec::new())
     }
 
     fn authenticate_management(
@@ -5420,6 +5416,44 @@ mod tests {
                 .last(),
             Some(&2)
         );
+    }
+
+    #[test]
+    fn yubikit_reset_blocks_both_references_with_empty_fields() {
+        let mut piv = PivApplet::new(18, [5, 8, 0]);
+        for (ins, data) in [
+            (INS_VERIFY, &[0xff; 8][..]),
+            (INS_RESET_RETRY, &[0xff; 16][..]),
+        ] {
+            for expected in [0x63c2, 0x63c1, STATUS_AUTHENTICATION_BLOCKED] {
+                assert_eq!(
+                    piv.transmit(&command(ins, 0, REFERENCE_PIN, data)).status,
+                    expected
+                );
+                assert!(piv.take_persistent_change());
+            }
+        }
+        assert_eq!(piv.transmit(&command(INS_RESET, 0, 0, &[])).status, 0x9000);
+        assert_eq!(
+            (piv.pin.retries, piv.puk.retries),
+            (FACTORY_RETRIES, FACTORY_RETRIES)
+        );
+    }
+
+    #[test]
+    fn reset_retry_rejects_bad_length_and_invalid_replacement_pin() {
+        let mut piv = PivApplet::new(18, [5, 8, 0]);
+        fn reset(data: &[u8]) -> CommandApdu<'_> {
+            command(INS_RESET_RETRY, 0, REFERENCE_PIN, data)
+        }
+        assert_eq!(
+            piv.transmit(&reset(&[0xff; 15])).status,
+            STATUS_WRONG_LENGTH
+        );
+        assert_eq!(piv.puk.retries, FACTORY_RETRIES);
+        let invalid = [FACTORY_PUK.as_slice(), &[0xff; 8]].concat();
+        assert_eq!(piv.transmit(&reset(&invalid)).status, STATUS_INCORRECT_DATA);
+        assert_eq!(*piv.pin.value, FACTORY_PIN);
     }
 
     #[test]

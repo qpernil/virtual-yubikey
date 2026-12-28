@@ -180,6 +180,12 @@ ML-DSA-44/65/87, ML-KEM-512/768/1024, and concrete hybrid PQ/T KEM key generatio
 import and seed/expanded/combined standalone PQC import, metadata, signing, raw RSA private operations,
 ECDH/X25519 agreement, ML-KEM and hybrid-KEM decapsulation, and key move/delete. Reads of the
 four biometric and printed-information objects enforce PIV PIN verification.
+
+PIV reset requires both PIN and PUK to be blocked. For a correctly sized
+`RESET RETRY COUNTER` request the applet checks the PUK before validating the
+replacement PIN. This lets `ykman piv reset` exhaust the PUK with empty padded
+fields. An invalid replacement never changes the PIN.
+
 Standalone ML-DSA signs messages or 64-byte external μ values. For
 HashML-DSA the host computes μ from the public key, context, hash algorithm
 and digest. The PIV applet performs the private signing operation.
