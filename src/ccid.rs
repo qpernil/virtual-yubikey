@@ -96,6 +96,20 @@ impl Device {
         self.card.take_persistent_applets()
     }
 
+    fn set_powered(&mut self, active: bool) {
+        self.active = active;
+        self.card.reset();
+        self.chained_command.clear();
+        self.pending_response.clear();
+    }
+
+    /// Only a new USB generation discards incomplete transport frames.
+    /// A CCID power command can share a transfer with the next command.
+    pub(crate) fn power_cycle(&mut self) {
+        self.buffered.clear();
+        self.set_powered(false);
+    }
+
     /// Read a header packet first, then the exact remaining CCID frame bytes.
     /// A bounded initial read also tolerates fragmented or coalesced headers.
     pub(crate) fn next_read_length(&self) -> usize {
@@ -224,10 +238,7 @@ impl Device {
 
         let reply = match message_type {
             PC_TO_RDR_ICC_POWER_ON => {
-                self.active = true;
-                self.card.reset();
-                self.chained_command.clear();
-                self.pending_response.clear();
+                self.set_powered(true);
                 diagnostics::log(
                     Level::Info,
                     "ccid",
@@ -245,10 +256,7 @@ impl Device {
                 )
             }
             PC_TO_RDR_ICC_POWER_OFF => {
-                self.active = false;
-                self.card.reset();
-                self.chained_command.clear();
-                self.pending_response.clear();
+                self.set_powered(false);
                 diagnostics::log(
                     Level::Info,
                     "ccid",

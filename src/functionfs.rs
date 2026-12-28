@@ -2,11 +2,7 @@
 
 use crate::STOP_REQUESTED;
 use crate::diagnostics::{self, Level};
-use crate::worker_protocol::{
-    Channel, Kind, RUNTIME_DIRECTORY_ENV, Record, STATE_DIRECTORY_ENV, validate_initial_resources,
-};
 use durable_state::{MutationReceipt, PersistenceMode};
-use std::env;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -17,6 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 use usb_gadget_worker::{EndpointLifecycle, UsbBusEvent};
+use usb_gadget_worker::{
+    control::{RUNTIME_DIRECTORY_ENV, Record, STATE_DIRECTORY_ENV},
+    runtime::{self, Worker, required_path, stopping},
+};
 use usb_gadget_worker_io::File;
 use virtual_yubikey_core::storage::{
     AppletPersistenceHandle, DevicePersistenceHandle, DeviceStorage, PersistentApplet,
@@ -36,22 +36,15 @@ pub(crate) fn run_worker(
     display_kind: crate::cli::DisplayKind,
     persistence_mode: PersistenceMode,
 ) -> io::Result<()> {
-    if usb_gadget_worker::unix::is_root() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing to run the protocol worker as root",
-        ));
-    }
-
-    STOP_REQUESTED.store(false, Ordering::Relaxed);
-    let control = Channel::from_fixed_descriptor();
-    let resources = InitialResources::parse(validate_initial_resources(control.receive()?)?)?;
+    let [display_bus, display_control, touch_button, reconnect_button] =
+        runtime::initial_resources([
+            &["display-spi", "display-i2c"],
+            &["display-control"],
+            &["touch-button"],
+            &["reconnect-button"],
+        ])?
+        .map(File::from);
     let state_directory = required_path(STATE_DIRECTORY_ENV)?;
-    let display = crate::display::Controller::start(
-        resources.display_bus,
-        resources.display_control,
-        display_kind,
-    )?;
     let runtime_directory = required_path(RUNTIME_DIRECTORY_ENV)?;
     let storage = WorkerStorage {
         touch_socket: runtime_directory.join("touch.sock"),
@@ -93,133 +86,31 @@ pub(crate) fn run_worker(
         state: ccid_state,
         persistence: device_handle,
     };
-    let buttons = crate::buttons::Controller::start(
-        resources.touch_button,
-        resources.reconnect_button,
-        storage.touch_socket.clone(),
-    )?;
     let personality = crate::usb_identity::personality().to_cbor()?;
-    let mut configure_request = 1;
-    if buttons.reconnect_pressed() {
-        diagnostics::log(
-            Level::Info,
-            "usb",
-            "absent_at_startup",
-            format_args!("input=key3 pressed=true"),
-        );
-        control.send(&Record::new(
-            Kind::Configure,
-            0,
-            configure_request,
-            Vec::new(),
-        ))?;
-        if !wait_for_reinsert(&control, 0, &buttons, &personality, &mut configure_request)? {
-            let button_result = buttons.shutdown();
-            let display_result = display.shutdown();
-            return button_result.and(display_result);
-        }
-    } else {
-        control.send(&Record::new(
-            Kind::Configure,
-            0,
-            configure_request,
-            personality.clone(),
-        ))?;
-    }
     let keepalive = crate::keepalive::Scheduler::start()?;
-    let activity = display.activity();
-    let result = (|| loop {
-        let endpoints_record = control.receive()?;
-        if endpoints_record.kind == Kind::ConfigurationRejected {
-            return invalid(format!(
-                "supervisor rejected USB personality: {}",
-                String::from_utf8_lossy(&endpoints_record.body)
-            ));
-        }
-        if endpoints_record.kind != Kind::UsbEndpoints
-            || endpoints_record.generation == 0
-            || endpoints_record.request_id != configure_request
-        {
-            return invalid("expected USB endpoints for the published personality");
-        }
-        let generation = endpoints_record.generation;
-        let endpoints = Endpoints::from_record(endpoints_record)?;
-        STOP_REQUESTED.store(false, Ordering::Relaxed);
-        let lifecycle = Arc::new(EndpointLifecycle::new());
-        // A new gadget generation represents reinsertion. Ordinary USB bus
-        // events and CTAPHID INIT must not clear the temporary PIN block.
-        fido.state()
-            .lock()
-            .map_err(|_| io::Error::other("FIDO state lock poisoned"))?
-            .power_cycle();
-        let endpoint_runtime = endpoints.start(
-            fido.clone(),
-            smartcard.clone(),
-            EndpointServices {
-                serial,
-                storage: &storage,
-                keepalive: &keepalive,
-                display_activity: &activity,
-                touch_sensor: buttons.touch_sensor(),
-                lifecycle: Arc::clone(&lifecycle),
-            },
-        )?;
-        control.send(&Record::new(
-            Kind::Serving,
-            generation,
-            configure_request,
-            Vec::new(),
-        ))?;
-        diagnostics::log(
-            Level::Info,
-            "worker",
-            "ready",
-            format_args!("serial={serial} generation={generation} usb_endpoints=5"),
-        );
-
-        let control_result = serve_control(
-            &control,
-            generation,
-            endpoint_runtime.notifications(),
-            &display,
-            &buttons,
-            &mut configure_request,
-            &lifecycle,
-        );
-        lifecycle.stop();
-        let runtime_result = endpoint_runtime.shutdown();
-        let flush_result = persistence.flush();
-        let outcome = control_result?;
-        runtime_result?;
-        flush_result?;
-        match outcome {
-            ControlOutcome::Quiesce {
-                request_id,
-                ejected,
-            } => {
-                control.send(&Record::new(
-                    Kind::Quiesced,
-                    generation,
-                    request_id,
-                    Vec::new(),
-                ))?;
-                if !ejected {
-                    return Ok(());
-                }
-                if !wait_for_reinsert(
-                    &control,
-                    generation,
-                    &buttons,
-                    &personality,
-                    &mut configure_request,
-                )? {
-                    return Ok(());
-                }
-                continue;
+    let display = crate::display::Controller::start(display_bus, display_control, display_kind)?;
+    let buttons =
+        match crate::buttons::Controller::start(touch_button, storage.touch_socket.clone()) {
+            Ok(buttons) => buttons,
+            Err(error) => {
+                let _ = display.shutdown();
+                return Err(error);
             }
-            ControlOutcome::Exit => return Ok(()),
-        }
-    })();
+        };
+    let result = runtime::run(
+        &YubiKeyWorker {
+            serial,
+            fido,
+            smartcard,
+            storage,
+            keepalive: &keepalive,
+            display: &display,
+            touch_sensor: buttons.touch_sensor(),
+        },
+        &personality,
+        reconnect_button,
+        usb_gadget_worker_io::reconnect_pressed,
+    );
     drop(keepalive);
     let persistence_result = persistence.shutdown();
     let button_result = buttons.shutdown();
@@ -230,59 +121,130 @@ pub(crate) fn run_worker(
         .and(display_result)
 }
 
-struct InitialResources {
-    display_bus: File,
-    display_control: File,
-    touch_button: File,
-    reconnect_button: File,
+struct YubiKeyWorker<'a> {
+    serial: u32,
+    fido: AppletPersistenceHandle<FidoAuthenticator>,
+    smartcard: CcidPersistenceHandle,
+    storage: WorkerStorage,
+    keepalive: &'a crate::keepalive::Scheduler,
+    display: &'a crate::display::Controller,
+    touch_sensor: crate::buttons::TouchSensor,
 }
 
-impl InitialResources {
-    fn parse(resources: Vec<(String, File)>) -> io::Result<Self> {
-        let mut display_bus = None;
-        let mut display_control = None;
-        let mut touch_button = None;
-        let mut reconnect_button = None;
-        for (name, file) in resources {
-            let target = match name.as_str() {
-                "display-spi" | "display-i2c" => &mut display_bus,
-                "display-control" => &mut display_control,
-                "touch-button" => &mut touch_button,
-                "reconnect-button" => &mut reconnect_button,
-                _ => return invalid(format!("unexpected initial resource {name}")),
-            };
-            if target.replace(file).is_some() {
-                return invalid(format!("duplicate initial resource {name}"));
-            }
+impl Worker for YubiKeyWorker<'_> {
+    type Runtime = EndpointRuntime;
+
+    fn start(
+        &self,
+        record: Record,
+        lifecycle: Arc<EndpointLifecycle>,
+    ) -> io::Result<EndpointRuntime> {
+        use crate::usb_identity::{
+            CCID_BULK_PACKET_SIZE, CCID_IN, CCID_INTERRUPT_IN, CCID_OUT, FIDO_IN, FIDO_OUT,
+        };
+        let [fido_out, fido_in, ccid_out, ccid_in, ccid_interrupt] = runtime::endpoint_files(
+            record,
+            [
+                (FIDO_OUT, 3, 64),
+                (FIDO_IN, 3, 64),
+                (CCID_OUT, 2, CCID_BULK_PACKET_SIZE),
+                (CCID_IN, 2, CCID_BULK_PACKET_SIZE),
+                (CCID_INTERRUPT_IN, 3, 8),
+            ],
+        )?
+        .map(File::from);
+        // Reinsertion starts a new power cycle. Ordinary bus events and
+        // CTAPHID INIT must not clear the temporary FIDO PIN block.
+        self.smartcard
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("smart-card state lock poisoned"))?
+            .power_cycle();
+        self.fido
+            .state()
+            .lock()
+            .map_err(|_| io::Error::other("FIDO state lock poisoned"))?
+            .power_cycle();
+        Endpoints {
+            fido_out,
+            fido_in,
+            ccid_out,
+            ccid_in,
+            ccid_interrupt,
         }
-        Ok(Self {
-            display_bus: display_bus
-                .ok_or_else(|| data_error("missing display-spi or display-i2c resource"))?,
-            display_control: display_control
-                .ok_or_else(|| data_error("missing display-control resource"))?,
-            touch_button: touch_button
-                .ok_or_else(|| data_error("missing touch-button resource"))?,
-            reconnect_button: reconnect_button
-                .ok_or_else(|| data_error("missing reconnect-button resource"))?,
-        })
-    }
-}
-
-fn required_path(name: &str) -> io::Result<PathBuf> {
-    let value = env::var_os(name).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("missing inherited resource path {name}"),
+        .start(
+            self.fido.clone(),
+            self.smartcard.clone(),
+            EndpointServices {
+                serial: self.serial,
+                storage: &self.storage,
+                keepalive: self.keepalive,
+                display_activity: &self.display.activity(),
+                touch_sensor: self.touch_sensor.clone(),
+                lifecycle,
+            },
         )
-    })?;
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("inherited resource path {name} must be absolute"),
-        ));
     }
-    Ok(path)
+
+    fn ready(&self, generation: u32) {
+        diagnostics::log(
+            Level::Info,
+            "worker",
+            "ready",
+            format_args!(
+                "serial={} generation={generation} usb_endpoints=5",
+                self.serial
+            ),
+        );
+    }
+
+    fn published(&self, present: bool) -> io::Result<()> {
+        diagnostics::log(
+            Level::Info,
+            "usb",
+            "personality",
+            format_args!("present={present}"),
+        );
+        Ok(())
+    }
+
+    fn stop(&self, runtime: EndpointRuntime) -> io::Result<()> {
+        self.display
+            .unbind()
+            .and(runtime.shutdown())
+            .and(self.smartcard.persistence.flush())
+    }
+
+    fn bus_event(
+        &self,
+        runtime: &EndpointRuntime,
+        event: UsbBusEvent,
+        activation: u64,
+    ) -> io::Result<()> {
+        diagnostics::log(
+            Level::Info,
+            "usb",
+            "bus_event",
+            format_args!("event={event:?} activation={activation}"),
+        );
+        match event {
+            UsbBusEvent::Bind => self.display.bind(),
+            UsbBusEvent::Unbind => self.display.unbind(),
+            UsbBusEvent::Suspend => self.display.suspend(),
+            UsbBusEvent::Resume => self.display.resume(),
+            UsbBusEvent::Enable => match runtime.notifications.try_send(()) {
+                Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+                Err(TrySendError::Disconnected(())) => {
+                    Err(io::Error::other("CCID notification endpoint stopped"))
+                }
+            },
+            UsbBusEvent::Disable => Ok(()),
+        }
+    }
+
+    fn control_request(&self, request: &[u8]) -> io::Result<Vec<u8>> {
+        respond_to_control_request(request)
+    }
 }
 
 struct Endpoints {
@@ -346,89 +308,18 @@ impl FidoOperationCoordinator {
 }
 
 struct EndpointRuntime {
-    notifications: Option<SyncSender<()>>,
-    threads: Vec<thread::JoinHandle<()>>,
+    notifications: SyncSender<()>,
+    threads: [runtime::EndpointThread; 4],
 }
 
 impl EndpointRuntime {
-    fn notifications(&self) -> &SyncSender<()> {
-        self.notifications.as_ref().unwrap()
-    }
-
-    fn shutdown(mut self) -> io::Result<()> {
-        self.notifications.take();
-        for thread in self.threads {
-            thread
-                .join()
-                .map_err(|_| io::Error::other("USB endpoint thread panicked"))?;
-        }
-        Ok(())
+    fn shutdown(self) -> io::Result<()> {
+        drop(self.notifications);
+        runtime::join_endpoints(self.threads)
     }
 }
 
 impl Endpoints {
-    fn from_record(record: Record) -> io::Result<Self> {
-        let count = record
-            .body
-            .get(..2)
-            .ok_or_else(|| data_error("truncated USB endpoint map"))?;
-        let count = u16::from_be_bytes(count.try_into().unwrap()) as usize;
-        if record.body.len() != 2 + count * 4 || record.files.len() != count {
-            return invalid("USB endpoint map and descriptors differ");
-        }
-        let mut fido_out = None;
-        let mut fido_in = None;
-        let mut ccid_out = None;
-        let mut ccid_in = None;
-        let mut ccid_interrupt = None;
-        for (entry, file) in record.body[2..].as_chunks::<4>().0.iter().zip(record.files) {
-            usb_gadget_worker::unix::set_nonblocking(&file)?;
-            let address = entry[0];
-            let transfer_type = entry[1];
-            let packet_size = u16::from_be_bytes(entry[2..4].try_into().unwrap());
-            let target = match address {
-                crate::usb_identity::FIDO_OUT if transfer_type == 3 && packet_size == 64 => {
-                    &mut fido_out
-                }
-                crate::usb_identity::FIDO_IN if transfer_type == 3 && packet_size == 64 => {
-                    &mut fido_in
-                }
-                crate::usb_identity::CCID_OUT
-                    if transfer_type == 2
-                        && packet_size == crate::usb_identity::CCID_BULK_PACKET_SIZE =>
-                {
-                    &mut ccid_out
-                }
-                crate::usb_identity::CCID_IN
-                    if transfer_type == 2
-                        && packet_size == crate::usb_identity::CCID_BULK_PACKET_SIZE =>
-                {
-                    &mut ccid_in
-                }
-                crate::usb_identity::CCID_INTERRUPT_IN
-                    if transfer_type == 3 && packet_size == 8 =>
-                {
-                    &mut ccid_interrupt
-                }
-                _ => {
-                    return invalid(format!(
-                        "unexpected USB endpoint {address:#04x} type={transfer_type} packet_size={packet_size}"
-                    ));
-                }
-            };
-            if target.replace(file).is_some() {
-                return invalid(format!("duplicate USB endpoint {address:#04x}"));
-            }
-        }
-        Ok(Self {
-            fido_out: required_endpoint(fido_out, "FIDO OUT")?,
-            fido_in: required_endpoint(fido_in, "FIDO IN")?,
-            ccid_out: required_endpoint(ccid_out, "CCID OUT")?,
-            ccid_in: required_endpoint(ccid_in, "CCID IN")?,
-            ccid_interrupt: required_endpoint(ccid_interrupt, "CCID interrupt IN")?,
-        })
-    }
-
     fn start(
         self,
         fido: AppletPersistenceHandle<FidoAuthenticator>,
@@ -459,52 +350,27 @@ impl Endpoints {
         let fido_operations = Arc::new(FidoOperationCoordinator::default());
 
         let management_persistence = ccid.persistence.clone();
-        let notification_thread = thread::Builder::new()
-            .name("ccid-notify".to_owned())
-            .spawn(move || {
-                while notification_rx.recv().is_ok() {
-                    if let Err(error) = write_transfer(&mut ccid_interrupt, &[0x50, 0x03]) {
-                        if !endpoint_is_unavailable(&error) {
-                            diagnostics::log(
-                                Level::Info,
-                                "ccid",
-                                "notification_failed",
-                                format_args!("{error}"),
-                            );
-                            STOP_REQUESTED.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    } else {
-                        diagnostics::log(
-                            Level::Debug,
-                            "ccid",
-                            "slot_change_notification",
-                            format_args!("slot=0 present=true changed=true"),
-                        );
-                    }
-                }
-            })?;
+        let notification_thread = runtime::spawn_endpoint("ccid-notify", move || {
+            while notification_rx.recv().is_ok() {
+                write_transfer(&mut ccid_interrupt, &[0x50, 0x03])?;
+                diagnostics::log(
+                    Level::Debug,
+                    "ccid",
+                    "slot_change_notification",
+                    format_args!("slot=0 present=true changed=true"),
+                );
+            }
+            Ok(())
+        })?;
 
         // Keep OUT reception independent of IN completion. A host whose read
         // fills exactly may consume a trailing IN ZLP only during its next
         // exchange, after it has sent that exchange's OUT command.
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let ccid_reply_thread =
-            thread::Builder::new()
-                .name("ccid-in".to_owned())
-                .spawn(move || {
-                    if let Err(error) = serve_ccid_replies(ccid_in, reply_rx) {
-                        diagnostics::log(
-                            Level::Info,
-                            "ccid",
-                            "response_failed",
-                            format_args!("{error}"),
-                        );
-                        STOP_REQUESTED.store(true, Ordering::Relaxed);
-                    }
-                })?;
+            runtime::spawn_endpoint("ccid-in", move || serve_ccid_replies(ccid_in, reply_rx))?;
 
-        let ccid_thread = thread::Builder::new().name("ccid-usb".to_owned()).spawn({
+        let ccid_thread = runtime::spawn_endpoint("ccid-usb", {
             let clock = keepalive.handle();
             let display_activity = display_activity.clone();
             let presence = presence.clone();
@@ -520,19 +386,11 @@ impl Endpoints {
                     display_activity,
                     lifecycle,
                 };
-                if let Err(error) = serve_ccid(ccid_out, reply_tx, ccid, runtime) {
-                    diagnostics::log(
-                        Level::Info,
-                        "ccid",
-                        "transport_failed",
-                        format_args!("{error}"),
-                    );
-                    STOP_REQUESTED.store(true, Ordering::Relaxed);
-                }
+                serve_ccid(ccid_out, reply_tx, ccid, runtime)
             }
         })?;
 
-        let fido_thread = thread::Builder::new().name("fido-hid".to_owned()).spawn({
+        let fido_thread = runtime::spawn_endpoint("fido-hid", {
             let runtime = HidRuntime {
                 serial,
                 persistence: management_persistence,
@@ -541,248 +399,17 @@ impl Endpoints {
                 clock: keepalive.handle(),
                 lifecycle,
             };
-            move || {
-                if let Err(error) = serve_hid(fido_out, fido_in, fido, runtime) {
-                    diagnostics::log(
-                        Level::Info,
-                        "ctaphid",
-                        "transport_failed",
-                        format_args!("{error}"),
-                    );
-                    STOP_REQUESTED.store(true, Ordering::Relaxed);
-                }
-            }
+            move || serve_hid(fido_out, fido_in, fido, runtime)
         })?;
         Ok(EndpointRuntime {
-            notifications: Some(notification_tx),
-            threads: vec![
+            notifications: notification_tx,
+            threads: [
                 notification_thread,
                 ccid_thread,
                 ccid_reply_thread,
                 fido_thread,
             ],
         })
-    }
-}
-
-fn required_endpoint(file: Option<File>, name: &str) -> io::Result<File> {
-    file.ok_or_else(|| data_error(format!("missing {name} endpoint")))
-}
-
-enum ControlOutcome {
-    Quiesce { request_id: u32, ejected: bool },
-    Exit,
-}
-
-fn serve_control(
-    control: &Channel<'static>,
-    generation: u32,
-    ccid_notifications: &SyncSender<()>,
-    display: &crate::display::Controller,
-    buttons: &crate::buttons::Controller,
-    configure_request: &mut u32,
-    lifecycle: &EndpointLifecycle,
-) -> io::Result<ControlOutcome> {
-    let mut unconfiguration_pending = false;
-    loop {
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: control.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: buttons.reconnect_descriptor(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // A timeout lets signal and endpoint failures terminate the generation.
-        let Some(_) = usb_gadget_worker::unix::poll(&mut poll_fds, 250)? else {
-            continue;
-        };
-        if STOP_REQUESTED.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "USB endpoint generation stopped",
-            ));
-        }
-        if poll_fds[0].revents == 0 && poll_fds[1].revents == 0 {
-            continue;
-        }
-        if poll_fds[0].revents & libc::POLLIN == 0 {
-            let unexpected = poll_fds[0].revents;
-            if unexpected != 0 {
-                STOP_REQUESTED.store(true, Ordering::Relaxed);
-                return if unexpected & libc::POLLHUP != 0 {
-                    Ok(ControlOutcome::Exit)
-                } else {
-                    Err(io::Error::other(format!(
-                        "worker-control descriptor reported poll events 0x{unexpected:x}"
-                    )))
-                };
-            }
-        } else {
-            let record = match control.receive() {
-                Ok(record) => record,
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    STOP_REQUESTED.store(true, Ordering::Relaxed);
-                    return Ok(ControlOutcome::Exit);
-                }
-                Err(error) => return Err(error),
-            };
-            if record.generation != generation || !record.files.is_empty() {
-                return invalid("supervisor sent a mismatched runtime record");
-            }
-            match record.kind {
-                Kind::UsbBusEvent if record.request_id == 0 => {
-                    let (event, activation) = UsbBusEvent::decode(&record.body)?;
-                    diagnostics::log(
-                        Level::Info,
-                        "usb",
-                        "bus_event",
-                        format_args!("event={event:?} activation={activation}"),
-                    );
-                    if event == UsbBusEvent::Enable {
-                        lifecycle.activate(activation);
-                    }
-                    if event == UsbBusEvent::Bind {
-                        display.bind()?;
-                    } else if event == UsbBusEvent::Unbind {
-                        display.unbind()?;
-                    } else if event == UsbBusEvent::Enable {
-                        match ccid_notifications.try_send(()) {
-                            Ok(()) | Err(TrySendError::Full(())) => {}
-                            Err(TrySendError::Disconnected(())) => {
-                                return Err(io::Error::other("CCID notification endpoint stopped"));
-                            }
-                        }
-                    } else if event == UsbBusEvent::Suspend {
-                        display.suspend()?;
-                    } else if event == UsbBusEvent::Resume {
-                        display.resume()?;
-                    }
-                }
-                Kind::UsbControlRequest if record.request_id != 0 => {
-                    let response = respond_to_control_request(&record.body)?;
-                    control.send(&Record::new(
-                        Kind::UsbControlResponse,
-                        generation,
-                        record.request_id,
-                        response,
-                    ))?;
-                }
-                Kind::Quiesce if record.body.is_empty() => {
-                    STOP_REQUESTED.store(true, Ordering::Relaxed);
-                    lifecycle.stop();
-                    display.unbind()?;
-                    return if record.request_id == 0 {
-                        Ok(ControlOutcome::Quiesce {
-                            request_id: 0,
-                            ejected: false,
-                        })
-                    } else if unconfiguration_pending && record.request_id == *configure_request {
-                        Ok(ControlOutcome::Quiesce {
-                            request_id: record.request_id,
-                            ejected: true,
-                        })
-                    } else {
-                        invalid("supervisor quiesced an unknown configuration request")
-                    };
-                }
-                _ => return invalid(format!("unexpected runtime record {:?}", record.kind)),
-            }
-        }
-
-        if poll_fds[1].revents & libc::POLLIN != 0
-            && !unconfiguration_pending
-            && buttons.take_reconnect_state()?
-        {
-            let request_id = configure_request
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("USB configuration request overflow"))?;
-            control.send(&Record::new(
-                Kind::Configure,
-                generation,
-                request_id,
-                Vec::new(),
-            ))?;
-            *configure_request = request_id;
-            unconfiguration_pending = true;
-            diagnostics::log(
-                Level::Info,
-                "usb",
-                "eject_requested",
-                format_args!("generation={generation} request={request_id}"),
-            );
-        }
-        let unexpected = poll_fds[1].revents & !libc::POLLIN;
-        if unexpected != 0 {
-            return Err(io::Error::other(format!(
-                "reconnect notification descriptor reported poll events 0x{unexpected:x}"
-            )));
-        }
-    }
-}
-
-fn wait_for_reinsert(
-    control: &Channel<'static>,
-    generation: u32,
-    buttons: &crate::buttons::Controller,
-    personality: &[u8],
-    configure_request: &mut u32,
-) -> io::Result<bool> {
-    loop {
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: control.as_raw_fd(),
-                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: buttons.reconnect_descriptor(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let Some(_) = usb_gadget_worker::unix::poll(&mut poll_fds, -1)? else {
-            continue;
-        };
-        if poll_fds[0].revents != 0 {
-            return match control.receive() {
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-                Err(error) => Err(error),
-                Ok(record) => invalid(format!(
-                    "unexpected supervisor message while USB is ejected: {:?}",
-                    record.kind
-                )),
-            };
-        }
-        if poll_fds[1].revents & libc::POLLIN != 0 && !buttons.take_reconnect_state()? {
-            let request_id = configure_request
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("USB configuration request overflow"))?;
-            control.send(&Record::new(
-                Kind::Configure,
-                generation,
-                request_id,
-                personality.to_vec(),
-            ))?;
-            *configure_request = request_id;
-            diagnostics::log(
-                Level::Info,
-                "usb",
-                "insert_requested",
-                format_args!("generation={generation} request={request_id}"),
-            );
-            return Ok(true);
-        }
-        let unexpected = poll_fds[1].revents & !libc::POLLIN;
-        if unexpected != 0 {
-            return Err(io::Error::other(format!(
-                "reconnect notification descriptor reported poll events 0x{unexpected:x}"
-            )));
-        }
     }
 }
 
@@ -874,7 +501,7 @@ fn serve_ccid(
     while let Some(next_activation) = lifecycle.wait_for_activation_after(activation) {
         activation = next_activation;
         loop {
-            if STOP_REQUESTED.load(Ordering::Relaxed) {
+            if stopping() {
                 return Ok(());
             }
             let read_length = ccid
@@ -887,6 +514,7 @@ fn serve_ccid(
                 // command or appending anything to the partial-frame buffer.
                 Ok(0) => {}
                 Ok(length) => {
+                    ccid.persistence.check_health()?;
                     let _activity = display_activity.begin();
                     let (replies, applet_mutation, force_fido, fido_mutations) = {
                         let mut state = ccid
@@ -901,7 +529,7 @@ fn serve_ccid(
                             &clock,
                             || {
                                 presence.wait_for(CCID_TOUCH_TIMEOUT, || {
-                                    Ok(if STOP_REQUESTED.load(Ordering::Relaxed) {
+                                    Ok(if stopping() {
                                         crate::presence::WaitControl::Cancel
                                     } else {
                                         crate::presence::WaitControl::Continue
@@ -950,6 +578,7 @@ fn serve_ccid(
                     for mutation in fido_mutations {
                         mutation.wait()?;
                     }
+                    ccid.persistence.check_health()?;
                     for reply in replies {
                         queue_ccid_reply(&replies_out, reply)?;
                     }
@@ -990,12 +619,12 @@ fn serve_hid(
             virtual_yubikey_core::DeviceProfile::yubikey_5_8_ccid(serial),
             management,
         );
-        while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        while !stopping() {
             let report = match receiver.recv_timeout(Duration::from_millis(250)) {
                 Ok(Ok(report)) => report,
                 Ok(Err(error)) => return Err(error),
                 Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) if STOP_REQUESTED.load(Ordering::Relaxed) => {
+                Err(RecvTimeoutError::Disconnected) if stopping() => {
                     return Ok(());
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -1013,6 +642,7 @@ fn serve_hid(
                     );
                 }
                 _ => {
+                    persistence.check_health()?;
                     let report: [u8; crate::ctaphid::REPORT_SIZE] = report.try_into().unwrap();
                     diagnostics::log(
                         Level::Debug,
@@ -1173,6 +803,7 @@ fn serve_hid(
                     if let Some(error) = command_error {
                         return Err(error);
                     }
+                    persistence.check_health()?;
                     for reply in replies {
                         write_transfer(&mut input, &reply)?;
                     }
@@ -1181,6 +812,10 @@ fn serve_hid(
         }
         Ok(())
     })();
+    if result.is_err() {
+        // Let the control loop retire the reader before waiting for it.
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
     let reader_result = reports.shutdown();
     result.and(reader_result)
 }
@@ -1201,7 +836,7 @@ impl HidReader {
                 while let Some(next_activation) = lifecycle.wait_for_activation_after(activation) {
                     activation = next_activation;
                     loop {
-                        if STOP_REQUESTED.load(Ordering::Relaxed) {
+                        if stopping() {
                             return;
                         }
                         match output.read(&mut report) {
@@ -1401,7 +1036,7 @@ fn exchange_shared_fido_inner(
     let requires_presence = FidoAuthenticator::requires_user_presence(request);
     if requires_presence {
         match presence.wait_for_outcome(FIDO_TOUCH_TIMEOUT, || {
-            Ok(if STOP_REQUESTED.load(Ordering::Relaxed) {
+            Ok(if stopping() {
                 crate::presence::WaitControl::Cancel
             } else {
                 crate::presence::WaitControl::Continue
@@ -1537,7 +1172,7 @@ fn wait_for_touch(
 ) -> io::Result<crate::presence::WaitOutcome> {
     let keepalives = clock.subscribe(Duration::ZERO, HID_KEEPALIVE_INTERVAL)?;
     presence.wait_for_outcome(FIDO_TOUCH_TIMEOUT, || {
-        if STOP_REQUESTED.load(Ordering::Relaxed) {
+        if stopping() {
             return Ok(crate::presence::WaitControl::Cancel);
         }
         if poll_hid_cancel(reports, channel, "report_ignored_while_waiting")? {
@@ -1571,7 +1206,7 @@ fn poll_hid_cancel(
     let bytes = match reports.try_recv() {
         Ok(result) => result?,
         Err(TryRecvError::Empty) => return Ok(false),
-        Err(TryRecvError::Disconnected) if STOP_REQUESTED.load(Ordering::Relaxed) => {
+        Err(TryRecvError::Disconnected) if stopping() => {
             return Ok(false);
         }
         Err(TryRecvError::Disconnected) => return Err(io::Error::other("FIDO OUT reader stopped")),

@@ -273,6 +273,11 @@ pub struct DevicePersistenceHandle {
     dirty: Arc<AtomicU8>,
 }
 impl DevicePersistenceHandle {
+    /// Surface a writer failure even for commands that do not change state.
+    pub fn check_health(&self) -> io::Result<()> {
+        self.runtime.check_health()
+    }
+
     pub fn record_mutations(
         &self,
         applets: impl IntoIterator<Item = PersistentApplet>,
@@ -281,6 +286,7 @@ impl DevicePersistenceHandle {
             .into_iter()
             .fold(0, |mask, applet| mask | applet.bit());
         if mask == 0 {
+            self.check_health()?;
             return Ok(None);
         }
         // No runtime-state locks are acquired here, so this is safe inside an
@@ -602,6 +608,9 @@ mod tests {
         );
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(handle.record_mutations([PersistentApplet::Piv]).is_err());
+        // A read-only operation must also see the failed writer.
+        assert!(handle.check_health().is_err());
+        assert!(handle.record_mutations([]).is_err());
         assert!(runtime.shutdown().is_err());
     }
     #[test]

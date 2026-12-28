@@ -1,9 +1,11 @@
 use durable_state::PersistenceMode;
 use std::io;
+pub(crate) use usb_gadget_worker_io::options::DisplayKind;
+use usb_gadget_worker_io::options::WorkerOptions;
+#[cfg(test)]
 use virtual_yubikey_core::storage::DEFAULT_PERSISTENCE_MODE;
 
 use crate::diagnostics::Level;
-pub(crate) const DEFAULT_SERIAL: u32 = 12_345_678;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Options {
@@ -13,59 +15,16 @@ pub(crate) struct Options {
     pub(crate) persistence: PersistenceMode,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DisplayKind {
-    St7789Spi,
-    Sh1106Spi,
-    Sh1106I2c,
-}
-
-impl DisplayKind {
-    #[cfg(unix)]
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::St7789Spi => "st7789-spi",
-            Self::Sh1106Spi => "sh1106-spi",
-            Self::Sh1106I2c => "sh1106-i2c",
-        }
-    }
-
-    fn parse(value: &str) -> io::Result<Self> {
-        match value {
-            "st7789-spi" => Ok(Self::St7789Spi),
-            "sh1106-spi" => Ok(Self::Sh1106Spi),
-            "sh1106-i2c" => Ok(Self::Sh1106I2c),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid display {value:?}; use st7789-spi, sh1106-spi, or sh1106-i2c"),
-            )),
-        }
-    }
-}
-
 pub(crate) fn parse<I>(arguments: I) -> io::Result<Options>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut serial = DEFAULT_SERIAL;
+    let mut common = WorkerOptions::default();
     let mut log_level = Level::Info;
-    let mut display = DisplayKind::St7789Spi;
-    let mut persistence = DEFAULT_PERSISTENCE_MODE;
     let mut arguments = arguments.into_iter();
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--serial" => {
-                let value = arguments.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--serial needs a value")
-                })?;
-                serial = value.parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid decimal serial number: {value}"),
-                    )
-                })?;
-            }
             "--log-level" => {
                 let value = arguments.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--log-level needs a value")
@@ -77,12 +36,6 @@ where
                     )
                 })?;
             }
-            "--display" => {
-                let value = arguments.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--display needs a value")
-                })?;
-                display = DisplayKind::parse(&value)?;
-            }
             "--help" | "-h" => {
                 println!(
                     "Usage: virtual-yubikey-worker [--serial DECIMAL] [--log-level LEVEL] [--display BACKEND] [--persistence MODE]\n\
@@ -93,48 +46,22 @@ where
                      BACKEND is st7789-spi (default), sh1106-spi, or sh1106-i2c.\n\
                      MODE is batched (default, 500 ms) or immediate.\n\
                      LEVEL is off, info (default), debug, or trace. Trace includes payloads\n\
-                     and may expose secrets once stateful commands are implemented."
+                     and may expose secrets."
                 );
                 std::process::exit(0);
             }
-            value if value.starts_with("--display=") => {
-                display = DisplayKind::parse(&value["--display=".len()..])?;
-            }
-            "--persistence" => {
-                let value = arguments.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--persistence needs a value")
-                })?;
-                persistence = parse_persistence(&value)?;
-            }
-            value if value.starts_with("--persistence=") => {
-                persistence = parse_persistence(&value["--persistence=".len()..])?;
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unknown argument: {argument}"),
-                ));
-            }
+            _ => common.parse_option(&argument, &mut arguments)?,
         }
     }
 
     Ok(Options {
-        serial,
+        serial: common.serial,
         log_level,
-        display,
-        persistence,
+        display: common.display,
+        persistence: common
+            .batch_interval
+            .map_or(PersistenceMode::Immediate, PersistenceMode::Batched),
     })
-}
-
-fn parse_persistence(value: &str) -> io::Result<PersistenceMode> {
-    match value {
-        "batched" => Ok(DEFAULT_PERSISTENCE_MODE),
-        "immediate" => Ok(PersistenceMode::Immediate),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid persistence mode {value:?}; use batched or immediate"),
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -143,7 +70,7 @@ mod tests {
 
     #[test]
     fn defaults_to_the_virtual_yubikey_serial() {
-        assert_eq!(parse(Vec::<String>::new()).unwrap().serial, DEFAULT_SERIAL);
+        assert_eq!(parse(Vec::<String>::new()).unwrap().serial, 12_345_678);
     }
 
     #[test]

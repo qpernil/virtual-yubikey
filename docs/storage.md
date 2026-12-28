@@ -52,6 +52,10 @@ for durable writes before acknowledging an operation. Each replacement uses a
 mode-0600 temporary file, file sync, atomic rename and directory sync. Applet
 files are independent: a batch is not an atomic transaction across applets.
 A write failure fails outstanding receipts and notifies the host.
+Hosts can call `DevicePersistenceHandle::check_health` before processing
+a command and before returning a reply. The USB worker does both. Recording
+an empty mutation set also checks for a prior failure. These checks do not
+force a batch to disk.
 
 Embedded hosts protect the core device with a mutex. USB hosts keep separate
 FIDO and CCID state locks and route HID and CCID FIDO requests to one shared

@@ -226,21 +226,112 @@ fn touch_is_required_and_registered_handles_survive_process_restart() {
     worker.shutdown().unwrap();
 }
 
-#[test]
-fn real_reconnect_input_ejects_and_creates_a_fresh_generation() {
-    let directory = TestDirectory::new().unwrap();
-    let mut worker = ready(&directory);
+fn request_eject(worker: &mut Harness) -> u32 {
     worker.set_input("reconnect-button", true).unwrap();
     let absent = worker.receive().unwrap();
     assert_eq!(absent.kind, Kind::Configure);
     assert!(absent.body.is_empty());
     assert_eq!(absent.generation, 1);
-    worker.quiesce(absent.request_id).unwrap();
+    absent.request_id
+}
+
+fn eject(worker: &mut Harness) {
+    let request = request_eject(worker);
+    worker.quiesce(request).unwrap();
+}
+
+fn reinsert(worker: &mut Harness) {
     worker.set_input("reconnect-button", false).unwrap();
+    worker.configure().unwrap();
+    worker.activate().unwrap();
+    barrier(worker);
+    assert_eq!(worker.endpoint(0x82).unwrap().receive().unwrap(), [0x50, 3]);
+}
+
+#[test]
+fn ejected_worker_honors_sigterm() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    eject(&mut worker);
+    assert!(worker.terminate().unwrap().success());
+}
+
+#[test]
+fn reinserted_ccid_starts_inactive() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(0x62, 1, &[]))
+        .unwrap();
+    assert_eq!(receive_ccid(&worker, 1)[7], 0);
+    eject(&mut worker);
+    reinsert(&mut worker);
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(0x65, 2, &[]))
+        .unwrap();
+    assert_eq!(receive_ccid(&worker, 2)[7], 1);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn reinserted_ccid_discards_partial_frames() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    // Coalesce a complete command and half a header so the first reply
+    // proves the worker received the fragment before we eject it.
+    let mut packet = ccid_request(0x65, 1, &[]);
+    packet.extend_from_slice(&ccid_request(0x65, 2, &[])[..5]);
+    worker.endpoint(CCID_OUT).unwrap().send(&packet).unwrap();
+    receive_ccid(&worker, 1);
+    eject(&mut worker);
+    reinsert(&mut worker);
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(0x62, 3, &[]))
+        .unwrap();
+    assert_eq!(&receive_ccid(&worker, 3)[10..], virtual_yubikey_core::ATR);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn ejection_services_pending_bus_and_control_records_until_quiesce() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    let request = request_eject(&mut worker);
+    // Records sent before the supervisor saw Configure still belong to this generation.
+    worker.bus_event(UsbBusEvent::Suspend).unwrap();
+    barrier(&mut worker);
+    worker.quiesce(request).unwrap();
+    reinsert(&mut worker);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn releasing_key3_before_quiesce_does_not_strand_the_worker() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    let request = request_eject(&mut worker);
+    worker.set_input("reconnect-button", false).unwrap();
+    worker.quiesce(request).unwrap();
     worker.configure().unwrap();
     assert_eq!(worker.generation(), 2);
     worker.activate().unwrap();
     barrier(&mut worker);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn real_reconnect_input_ejects_and_creates_a_fresh_generation() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    eject(&mut worker);
+    reinsert(&mut worker);
+    assert_eq!(worker.generation(), 2);
     let channel = init(&worker);
     assert_eq!(hid(&worker, channel, 1, b"reinserted"), b"reinserted");
     worker.shutdown().unwrap();

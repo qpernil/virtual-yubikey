@@ -120,13 +120,13 @@ core directly. The harness adds no requirement to that API.
 | `../software-key-core` | Sibling path dependency providing protocol-neutral key ownership, signing, verification, key serialization, standard X.509 signing/SPKI adapters, symmetric helpers, RSA encodings, ECDH/X25519 agreement, ML-DSA and ML-KEM operations, and ARKG-P256 derivation shared with clients such as `pkcs11rs` |
 | `crates/virtual-yubikey-core` | Logical firmware: profile, ISO 7816 routing, shared secure messaging, and persistent FIDO, PIV, OpenPGP, YubiHSM Auth, and Security Domain state |
 | `main.rs` | Worker startup and signal handling |
-| `cli.rs` | Worker option validation |
+| `cli.rs` | Log level and shared USB worker options from `usb_gadget_worker_io` |
 | `diagnostics.rs` | Structured, payload-safe logging |
 | `functionfs.rs` | Worker startup, supervisor control handling, and direct FunctionFS FIDO/CCID transports |
 | `ctaphid.rs` | CTAPHID channels, packet reassembly, command routing and response fragmentation |
 | `ccid.rs` | CCID framing, reader state, and smart-card activation |
 | `smartcard.rs` | Diagnostics adapter between CCID and `virtual-yubikey-core` |
-| `worker_protocol.rs` | Versioned lifecycle and `SCM_RIGHTS` resource channel shared with the supervisor |
+| `usb_gadget_worker::runtime` | Shared supervisor channel, descriptor validation and USB generation lifecycle |
 | `usb_identity.rs` | Complete typed USB personality published by the worker as CBOR |
 | `profiles/` | Root-installed worker launch and resource boundary |
 
@@ -595,10 +595,13 @@ Releasing KEY3 republishes the complete personality immediately, and the same
 worker restores the idle image when the new generation is bound. To the host
 and observer this is a spring-loaded eject and insertion without a process
 restart or an added reconnect delay.
-Reconnect notifications are coalesced wakes around the sampled current KEY3
-level, not a replay of edge history. Holding KEY3 at worker startup therefore
-keeps USB absent, and a dropped wake cannot leave the device detached after
-the physical button has been released.
+The shared worker loop drains KEY3 edges and samples the current level at
+startup, on activity and after quiescence. A release during teardown therefore
+restores USB without a second button press. SIGTERM and SIGINT remain effective
+while ejected. Each insertion powers the CCID card down, discards partial
+frames, command chains and pending replies, and clears transient applet and
+FIDO state. Persistent records survive. Suspend and resume keep the current
+generation.
 Display traffic never blocks a USB endpoint thread.
 
 The supervisor creates `/var/lib/virtual-yubikey` for the worker. All device
@@ -620,7 +623,9 @@ shutdown flush pending writes. `--persistence immediate` synchronizes changes
 before responses are sent; FIDO signature counters, PIN changes/retries, reset,
 U2F wrapping-key creation, OATH mutations, and Management configuration writes force a flush
 in either mode.
-Runtime state locks are released before durability waits. Applet files are
+The worker checks writer health before processing HID and CCID requests and
+before returning replies, including read-only replies. A writer failure stops
+the worker. Runtime state locks are released before durability waits. Applet files are
 independent; a batch does not provide a transaction across multiple files.
 
 Whole-device `state.cbor` files are not imported. Deployments moving embedded

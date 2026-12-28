@@ -25,8 +25,6 @@ mod presence;
 mod smartcard;
 #[cfg(any(unix, test))]
 mod usb_identity;
-#[cfg(any(unix, test))]
-mod worker_protocol;
 
 use std::env;
 use std::io;
