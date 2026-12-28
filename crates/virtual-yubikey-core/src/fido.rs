@@ -14,6 +14,7 @@ use software_key_core::{
     software_key_agreement::derive_with_signing_key,
     software_signing::{EcCurve, EdwardsCurve, KeyKind, SoftwarePublicKey, SoftwareSigningKey},
 };
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -57,14 +58,11 @@ pub(crate) const MAX_RESIDENT_CREDENTIALS: usize = 100;
 const MAX_CTAP_MESSAGE_SIZE: u16 = 7609;
 const PERSISTENT_STATE_VERSION: u8 = 8;
 
-const CKR_ARGUMENTS_BAD: u64 = 1;
-const CKR_DEVICE_ERROR: u64 = 2;
-
 #[derive(Clone, Copy, Debug)]
 struct Error;
 
-impl From<u64> for Error {
-    fn from(_: u64) -> Self {
+impl From<crate::cbor::EncodeError> for Error {
+    fn from(_: crate::cbor::EncodeError) -> Self {
         Self
     }
 }
@@ -95,13 +93,10 @@ pub(crate) struct FidoState {
     permissioned_pin_uv_auth_tokens: bool,
     credential_algorithms: Vec<FidoCredentialAlgorithm>,
     credentials: Vec<ResidentCredential>,
-    rp_enumeration: Vec<String>,
-    rp_enumeration_offset: usize,
-    credential_enumeration: Vec<usize>,
-    credential_enumeration_offset: usize,
-    assertion_enumeration: Vec<usize>,
-    assertion_enumeration_offset: usize,
-    assertion_client_data_hash: Vec<u8>,
+    rp_enumeration: VecDeque<usize>,
+    credential_enumeration: VecDeque<usize>,
+    assertion_enumeration: VecDeque<usize>,
+    assertion_client_data_hash: [u8; 32],
     assertion_user_verified: bool,
     assertion_user_present: bool,
     persistent_change: bool,
@@ -179,7 +174,7 @@ enum SigningInput<'a> {
 impl CredentialPrivateKey {
     fn generate(algorithm: FidoCredentialAlgorithm) -> Result<Self, Error> {
         let key = SoftwareSigningKey::generate_for_kind(algorithm.software_key_kind())
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+            .map_err(|_| Error)?;
         Ok(Self { algorithm, key })
     }
 
@@ -198,9 +193,7 @@ impl CredentialPrivateKey {
     }
 
     fn serialized(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.key
-            .serialized()
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))
+        self.key.serialized().map_err(|_| Error)
     }
 
     fn public_key_cose(&self) -> Result<Vec<u8>, Error> {
@@ -217,7 +210,7 @@ impl CredentialPrivateKey {
                     EcCurve::P224
                     | EcCurve::BrainpoolP256
                     | EcCurve::BrainpoolP384
-                    | EcCurve::BrainpoolP512 => return Err(CKR_DEVICE_ERROR.into()),
+                    | EcCurve::BrainpoolP512 => return Err(Error),
                 };
                 encode_ec2(self.algorithm.cose_identifier(), cose_curve, &uncompressed)
             }
@@ -228,7 +221,7 @@ impl CredentialPrivateKey {
             SoftwarePublicKey::Edwards {
                 curve: EdwardsCurve::Ed448,
                 ..
-            } => Err(CKR_DEVICE_ERROR.into()),
+            } => Err(Error),
             SoftwarePublicKey::MlDsa { public_key, .. } => {
                 encode_akp(self.algorithm.cose_identifier(), &public_key)
             }
@@ -244,11 +237,9 @@ impl CredentialPrivateKey {
             SigningInput::Message(message) => self.key.sign_message(algorithm, message),
             SigningInput::Prehash(digest) => self.key.sign_prehash(algorithm, digest),
         }
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map_err(|_| Error)?;
         if let Some(curve) = algorithm.ec_curve() {
-            signature
-                .to_ecdsa_der(curve)
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))
+            signature.to_ecdsa_der(curve).map_err(|_| Error)
         } else {
             Ok(signature.into_bytes())
         }
@@ -283,13 +274,10 @@ impl FidoState {
             permissioned_pin_uv_auth_tokens: configuration.permissioned_pin_uv_auth_tokens,
             credential_algorithms: configuration.credential_algorithms,
             credentials: Vec::new(),
-            rp_enumeration: Vec::new(),
-            rp_enumeration_offset: 0,
-            credential_enumeration: Vec::new(),
-            credential_enumeration_offset: 0,
-            assertion_enumeration: Vec::new(),
-            assertion_enumeration_offset: 0,
-            assertion_client_data_hash: Vec::new(),
+            rp_enumeration: VecDeque::new(),
+            credential_enumeration: VecDeque::new(),
+            assertion_enumeration: VecDeque::new(),
+            assertion_client_data_hash: [0; 32],
             assertion_user_verified: false,
             assertion_user_present: true,
             persistent_change: false,
@@ -302,7 +290,7 @@ impl FidoState {
         self.rp_enumeration.clear();
         self.credential_enumeration.clear();
         self.assertion_enumeration.clear();
-        self.assertion_client_data_hash.clear();
+        self.assertion_client_data_hash = [0; 32];
     }
 
     pub(crate) fn power_cycle(&mut self) {
@@ -319,6 +307,31 @@ impl FidoState {
         } else {
             None
         }
+    }
+
+    fn authorize_credential(
+        &mut self,
+        payload: &[u8],
+        permission: u8,
+    ) -> Result<(CredentialRequest, [u8; 32], bool), u8> {
+        let mut request = decode_credential_request(payload, permission)?;
+        let hash: [u8; 32] = request
+            .client_data_hash
+            .take()
+            .ok_or(CTAP2_ERR_OTHER)?
+            .try_into()
+            .map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
+        let verified = match (request.protocol, request.pin_uv_auth.as_deref()) {
+            (Some(protocol), Some(auth)) => {
+                let rp = request.rp_id.as_deref().ok_or(CTAP2_ERR_OTHER)?;
+                self.authorize_operation(protocol, permission, rp, &hash, auth)?;
+                true
+            }
+            (None, None) if self.policy.always_uv => return Err(CTAP2_ERR_PUAT_REQUIRED),
+            (None, None) => false,
+            _ => return Err(CTAP2_ERR_MISSING_PARAMETER),
+        };
+        Ok((request, hash, verified))
     }
 
     fn authorize_operation(
@@ -380,127 +393,81 @@ impl FidoState {
     }
 
     pub(crate) fn encode_persistent(&self) -> Result<Vec<u8>, &'static str> {
-        let mut output = Vec::new();
-        let mut encoder = Encoder::new(&mut output);
-        encoder
-            .map(11)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .u8(1)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .u8(PERSISTENT_STATE_VERSION)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .u8(2)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .bytes(&self.device_identifier)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .u8(3)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .bytes(
-                self.pin
-                    .as_ref()
-                    .map(|pin| pin.as_slice())
-                    .unwrap_or_default(),
-            )
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .u8(4)
-            .map_err(|_| "cannot encode persistent FIDO state")?
-            .array(
-                u64::try_from(self.credentials.len())
-                    .map_err(|_| "too many credentials to persist")?,
-            )
-            .map_err(|_| "cannot encode persistent FIDO state")?;
-        for credential in &self.credentials {
-            let private_key = credential
-                .private_key
-                .serialized()
-                .map_err(|_| "cannot serialize persistent credential key")?;
+        crate::cbor::encode_state(|encoder| {
             encoder
-                .map(12)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(1)
-                .map_err(|_| "cannot encode persistent credential")?
-                .str(&credential.rp_id)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(2)
-                .map_err(|_| "cannot encode persistent credential")?
-                .str(&credential.rp_name)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(3)
-                .map_err(|_| "cannot encode persistent credential")?
-                .bytes(&credential.user_id)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(4)
-                .map_err(|_| "cannot encode persistent credential")?
-                .str(&credential.user_name)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(5)
-                .map_err(|_| "cannot encode persistent credential")?
-                .str(&credential.user_display_name)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(6)
-                .map_err(|_| "cannot encode persistent credential")?
-                .bytes(&credential.credential_id)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(7)
-                .map_err(|_| "cannot encode persistent credential")?
-                .bytes(private_key.as_slice())
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(8)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u32(credential.counter)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(9)
-                .map_err(|_| "cannot encode persistent credential")?
-                .bool(credential.discoverable)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(10)
-                .map_err(|_| "cannot encode persistent credential")?
+                .map(11)?
+                .u8(1)?
+                .u8(PERSISTENT_STATE_VERSION)?
+                .u8(2)?
+                .bytes(&self.device_identifier)?
+                .u8(3)?
                 .bytes(
-                    credential
-                        .preview
+                    self.pin
                         .as_ref()
-                        .map(|preview| preview.signing_key_handle.as_slice())
+                        .map(|pin| pin.as_slice())
                         .unwrap_or_default(),
-                )
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(11)
-                .map_err(|_| "cannot encode persistent credential")?
-                .i64(credential.private_key.algorithm().cose_identifier())
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(12)
-                .map_err(|_| "cannot encode persistent credential")?
-                .u8(credential.protection as u8)
-                .map_err(|_| "cannot encode persistent credential")?;
-        }
-        encoder
-            .u8(5)
-            .map_err(|_| "cannot encode persistent PIN retries")?
-            .u8(self.pin_retries)
-            .map_err(|_| "cannot encode persistent PIN retries")?
-            .u8(6)
-            .map_err(|_| "cannot encode persistent PIN token")?
-            .bytes(&self.persistent_pin_uv_auth_token)
-            .map_err(|_| "cannot encode persistent PIN token")?
-            .u8(7)
-            .map_err(|_| "cannot encode persistent PIN permission")?
-            .bool(self.persistent_token_granted)
-            .map_err(|_| "cannot encode persistent PIN retries")?;
-        encoder
-            .u8(8)
-            .map_err(|_| "cannot encode FIDO attestation")?;
-        encode_identity(&mut encoder, self.attestation.as_ref())?;
-        encoder
-            .u8(9)
-            .map_err(|_| "cannot encode U2F wrapping key")?
-            .bytes(self.u2f_wrapping_key.as_deref().map_or(&[], Vec::as_slice))
-            .map_err(|_| "cannot encode U2F wrapping key")?
-            .u8(10)
-            .map_err(|_| "cannot encode U2F counter")?
-            .u32(self.u2f_counter)
-            .map_err(|_| "cannot encode U2F counter")?;
-        encoder.u8(11).map_err(|_| "cannot encode FIDO policy")?;
-        self.policy.encode(&mut encoder)?;
-        Ok(output)
+                )?
+                .u8(4)?
+                .array(
+                    u64::try_from(self.credentials.len())
+                        .map_err(|_| "too many credentials to persist")?,
+                )?;
+            for credential in &self.credentials {
+                let private_key = credential
+                    .private_key
+                    .serialized()
+                    .map_err(|_| "cannot serialize persistent credential key")?;
+                encoder
+                    .map(12)?
+                    .u8(1)?
+                    .str(&credential.rp_id)?
+                    .u8(2)?
+                    .str(&credential.rp_name)?
+                    .u8(3)?
+                    .bytes(&credential.user_id)?
+                    .u8(4)?
+                    .str(&credential.user_name)?
+                    .u8(5)?
+                    .str(&credential.user_display_name)?
+                    .u8(6)?
+                    .bytes(&credential.credential_id)?
+                    .u8(7)?
+                    .bytes(private_key.as_slice())?
+                    .u8(8)?
+                    .u32(credential.counter)?
+                    .u8(9)?
+                    .bool(credential.discoverable)?
+                    .u8(10)?
+                    .bytes(
+                        credential
+                            .preview
+                            .as_ref()
+                            .map(|preview| preview.signing_key_handle.as_slice())
+                            .unwrap_or_default(),
+                    )?
+                    .u8(11)?
+                    .i64(credential.private_key.algorithm().cose_identifier())?
+                    .u8(12)?
+                    .u8(credential.protection as u8)?;
+            }
+            encoder
+                .u8(5)?
+                .u8(self.pin_retries)?
+                .u8(6)?
+                .bytes(&self.persistent_pin_uv_auth_token)?
+                .u8(7)?
+                .bool(self.persistent_token_granted)?;
+            encoder.u8(8)?;
+            encode_identity(encoder, self.attestation.as_ref())?;
+            encoder
+                .u8(9)?
+                .bytes(self.u2f_wrapping_key.as_deref().map_or(&[], Vec::as_slice))?
+                .u8(10)?
+                .u32(self.u2f_counter)?;
+            encoder.u8(11)?;
+            self.policy.encode(encoder)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn decode_persistent(
@@ -679,24 +646,19 @@ impl FidoState {
 }
 
 fn encode_identity(
-    encoder: &mut Encoder<&mut Vec<u8>>,
+    encoder: &mut Encoder<Vec<u8>>,
     identity: Option<&crate::fido_attestation::Identity>,
-) -> Result<(), &'static str> {
+) -> Result<(), crate::cbor::StateError> {
     if let Some(identity) = identity {
         let key = identity
             .serialized_key()
             .map_err(|_| "cannot serialize FIDO attestation key")?;
         encoder
-            .array(2)
-            .map_err(|_| "cannot encode FIDO attestation")?
-            .bytes(&key)
-            .map_err(|_| "cannot encode FIDO attestation")?
-            .bytes(identity.certificate())
-            .map_err(|_| "cannot encode FIDO attestation")?;
+            .array(2)?
+            .bytes(&key)?
+            .bytes(identity.certificate())?;
     } else {
-        encoder
-            .array(0)
-            .map_err(|_| "cannot encode FIDO attestation")?;
+        encoder.array(0)?;
     }
     Ok(())
 }
@@ -891,12 +853,12 @@ fn exchange_inner(state: &mut FidoState, request: &[u8]) -> Result<Vec<u8>, Erro
     if state.operation_token.as_ref().is_some_and(Token::expired) {
         state.reset_connection();
     }
-    let (&command, payload) = request.split_first().ok_or(CKR_ARGUMENTS_BAD)?;
+    let (&command, payload) = request.split_first().ok_or(Error)?;
     // A continuation is valid only for the immediately preceding assertion
     // sequence, including its original verification and protection checks.
     if command != AUTHENTICATOR_GET_NEXT_ASSERTION || !payload.is_empty() {
         state.assertion_enumeration.clear();
-        state.assertion_client_data_hash.clear();
+        state.assertion_client_data_hash = [0; 32];
     }
     if command != AUTHENTICATOR_CREDENTIAL_MANAGEMENT {
         state.rp_enumeration.clear();
@@ -946,7 +908,7 @@ fn authenticator_reset(state: &mut FidoState) -> Result<Vec<u8>, Error> {
 }
 
 #[derive(Default)]
-struct PreviewRequest {
+struct CredentialRequest {
     rp_id: Option<String>,
     rp_name: Option<String>,
     user_id: Option<Vec<u8>>,
@@ -968,7 +930,10 @@ struct PreviewRequest {
     protocol: Option<u8>,
 }
 
-fn decode_rp(decoder: &mut minicbor::Decoder<'_>, request: &mut PreviewRequest) -> Result<(), u8> {
+fn decode_rp(
+    decoder: &mut minicbor::Decoder<'_>,
+    request: &mut CredentialRequest,
+) -> Result<(), u8> {
     let count = decoder
         .map()
         .map_err(|_| CTAP2_ERR_INVALID_CBOR)?
@@ -1000,7 +965,7 @@ fn decode_rp(decoder: &mut minicbor::Decoder<'_>, request: &mut PreviewRequest) 
 
 fn decode_user(
     decoder: &mut minicbor::Decoder<'_>,
-    request: &mut PreviewRequest,
+    request: &mut CredentialRequest,
 ) -> Result<(), u8> {
     let count = decoder
         .map()
@@ -1078,7 +1043,7 @@ fn decode_credential_descriptor(decoder: &mut minicbor::Decoder<'_>) -> Result<V
 
 fn decode_algorithms(
     decoder: &mut minicbor::Decoder<'_>,
-    request: &mut PreviewRequest,
+    request: &mut CredentialRequest,
 ) -> Result<(), u8> {
     let count = decoder
         .array()
@@ -1110,7 +1075,7 @@ fn decode_algorithms(
 pub(crate) fn requires_user_presence(request: &[u8]) -> bool {
     match request.split_first() {
         Some((0x01 | 0x07 | 0x0b, _)) => true,
-        Some((&AUTHENTICATOR_GET_ASSERTION, payload)) => decode_preview_request(payload, true)
+        Some((&AUTHENTICATOR_GET_ASSERTION, payload)) => decode_credential_request(payload, GA)
             .map(|request| request.user_presence.unwrap_or(true))
             .unwrap_or(true),
         _ => false,
@@ -1122,7 +1087,7 @@ pub(crate) fn make_credential_algorithms(request: &[u8]) -> Option<Vec<i64>> {
     if command != AUTHENTICATOR_MAKE_CREDENTIAL {
         return None;
     }
-    decode_preview_request(payload, false)
+    decode_credential_request(payload, MC)
         .ok()
         .map(|request| request.algorithms)
 }
@@ -1139,18 +1104,13 @@ impl FidoState {
         &self,
         request: &[u8],
     ) -> Option<FidoCredentialAlgorithm> {
-        let (&command, payload) = request.split_first()?;
-        if command != AUTHENTICATOR_MAKE_CREDENTIAL {
-            return None;
-        }
-        let request = decode_preview_request(payload, false).ok()?;
-        self.select_credential_algorithm(&request.algorithms)
+        self.select_credential_algorithm(&make_credential_algorithms(request)?)
     }
 }
 
 fn decode_options(
     decoder: &mut minicbor::Decoder<'_>,
-    request: &mut PreviewRequest,
+    request: &mut CredentialRequest,
 ) -> Result<(), u8> {
     let count = decoder
         .map()
@@ -1171,7 +1131,7 @@ fn decode_options(
 
 fn decode_extensions(
     decoder: &mut minicbor::Decoder<'_>,
-    request: &mut PreviewRequest,
+    request: &mut CredentialRequest,
     registration: bool,
 ) -> Result<(), u8> {
     let count = decoder
@@ -1235,16 +1195,17 @@ fn decode_extensions(
     Ok(())
 }
 
-fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequest, u8> {
+fn decode_credential_request(payload: &[u8], permission: u8) -> Result<CredentialRequest, u8> {
     let mut decoder = minicbor::Decoder::new(payload);
     let count = decoder
         .map()
         .map_err(|_| CTAP2_ERR_INVALID_CBOR)?
         .ok_or(CTAP2_ERR_INVALID_CBOR)?;
-    let mut request = PreviewRequest::default();
+    let mut request = CredentialRequest::default();
     for _ in 0..count {
-        match decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)? {
-            1 if assertion && request.rp_id.is_none() => {
+        let field = decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
+        match (permission, field) {
+            (GA, 1) if request.rp_id.is_none() => {
                 request.rp_id = Some(
                     decoder
                         .str()
@@ -1252,7 +1213,7 @@ fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequ
                         .to_owned(),
                 )
             }
-            1 if !assertion && request.client_data_hash.is_none() => {
+            (MC, 1) | (GA, 2) if request.client_data_hash.is_none() => {
                 request.client_data_hash = Some(
                     decoder
                         .bytes()
@@ -1260,28 +1221,16 @@ fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequ
                         .to_vec(),
                 )
             }
-            2 if assertion && request.client_data_hash.is_none() => {
-                request.client_data_hash = Some(
-                    decoder
-                        .bytes()
-                        .map_err(|_| CTAP2_ERR_INVALID_CBOR)?
-                        .to_vec(),
-                )
-            }
-            2 if !assertion && request.rp_id.is_none() => decode_rp(&mut decoder, &mut request)?,
-            3 if !assertion && request.user_id.is_none() => {
-                decode_user(&mut decoder, &mut request)?
-            }
-            3 if assertion && request.credential_ids.is_empty() => {
+            (MC, 2) if request.rp_id.is_none() => decode_rp(&mut decoder, &mut request)?,
+            (MC, 3) if request.user_id.is_none() => decode_user(&mut decoder, &mut request)?,
+            (GA, 3) if request.credential_ids.is_empty() => {
                 request.credential_ids = decode_allow_list(&mut decoder)?
             }
-            4 if !assertion => decode_algorithms(&mut decoder, &mut request)?,
-            5 if !assertion => request.credential_ids = decode_allow_list(&mut decoder)?,
-            4 if assertion => decode_extensions(&mut decoder, &mut request, false)?,
-            6 if !assertion => decode_extensions(&mut decoder, &mut request, true)?,
-            5 if assertion => decode_options(&mut decoder, &mut request)?,
-            7 if !assertion => decode_options(&mut decoder, &mut request)?,
-            6 if assertion && request.pin_uv_auth.is_none() => {
+            (MC, 4) => decode_algorithms(&mut decoder, &mut request)?,
+            (MC, 5) => request.credential_ids = decode_allow_list(&mut decoder)?,
+            (GA, 4) | (MC, 6) => decode_extensions(&mut decoder, &mut request, permission == MC)?,
+            (GA, 5) | (MC, 7) => decode_options(&mut decoder, &mut request)?,
+            (GA, 6) | (MC, 8) if request.pin_uv_auth.is_none() => {
                 request.pin_uv_auth = Some(
                     decoder
                         .bytes()
@@ -1289,25 +1238,14 @@ fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequ
                         .to_vec(),
                 )
             }
-            7 if assertion && request.protocol.is_none() => {
+            (GA, 7) | (MC, 9) if request.protocol.is_none() => {
                 request.protocol = Some(decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?)
             }
-            8 if !assertion && request.pin_uv_auth.is_none() => {
-                request.pin_uv_auth = Some(
-                    decoder
-                        .bytes()
-                        .map_err(|_| CTAP2_ERR_INVALID_CBOR)?
-                        .to_vec(),
-                )
-            }
-            10 if !assertion => {
+            (MC, 10) => {
                 if request.enterprise.is_some() {
                     return Err(CTAP2_ERR_INVALID_CBOR);
                 }
                 request.enterprise = Some(decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?);
-            }
-            9 if !assertion && request.protocol.is_none() => {
-                request.protocol = Some(decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?)
             }
             _ => decoder.skip().map_err(|_| CTAP2_ERR_INVALID_CBOR)?,
         }
@@ -1446,30 +1384,17 @@ fn credential_management_rp_response(
 ) -> Result<Vec<u8>, Error> {
     let mut response = vec![CTAP2_OK];
     Encoder::new(&mut response)
-        .map(if total.is_some() { 3 } else { 2 })
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .map(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("id")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str(&credential.rp_id)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("name")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str(&credential.rp_name)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(4)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&sha256(credential.rp_id.as_bytes()))
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(if total.is_some() { 3 } else { 2 })?
+        .u8(3)?
+        .map(2)?
+        .str("id")?
+        .str(&credential.rp_id)?
+        .str("name")?
+        .str(&credential.rp_name)?
+        .u8(4)?
+        .bytes(&sha256(credential.rp_id.as_bytes()))?;
     if let Some(total) = total {
-        Encoder::new(&mut response)
-            .u8(5)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u64(u64::try_from(total).map_err(|_| Error::from(CKR_DEVICE_ERROR))?)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        Encoder::new(&mut response).u8(5)?.u64(total as u64)?;
     }
     Ok(response)
 }
@@ -1482,20 +1407,41 @@ fn credential_management_metadata_response(state: &FidoState) -> Result<Vec<u8>,
         .count();
     let mut response = vec![CTAP2_OK];
     Encoder::new(&mut response)
-        .map(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u64(u64::try_from(used).map_err(|_| Error::from(CKR_DEVICE_ERROR))?)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u64(
-            u64::try_from(MAX_RESIDENT_CREDENTIALS.saturating_sub(used))
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?,
-        )
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(2)?
+        .u8(1)?
+        .u64(used as u64)?
+        .u8(2)?
+        .u64(MAX_RESIDENT_CREDENTIALS.saturating_sub(used) as u64)?;
     Ok(response)
+}
+
+fn encode_descriptor(encoder: &mut Encoder<&mut Vec<u8>>, id: &[u8]) -> Result<(), Error> {
+    encoder
+        .map(2)?
+        .str("id")?
+        .bytes(id)?
+        .str("type")?
+        .str("public-key")?;
+    Ok(())
+}
+
+fn encode_user(
+    encoder: &mut Encoder<&mut Vec<u8>>,
+    credential: &ResidentCredential,
+    include_names: bool,
+) -> Result<(), Error> {
+    encoder
+        .map(if include_names { 3 } else { 1 })?
+        .str("id")?
+        .bytes(&credential.user_id)?;
+    if include_names {
+        encoder
+            .str("name")?
+            .str(&credential.user_name)?
+            .str("displayName")?
+            .str(&credential.user_display_name)?;
+    }
+    Ok(())
 }
 
 fn credential_management_credential_response(
@@ -1504,58 +1450,22 @@ fn credential_management_credential_response(
 ) -> Result<Vec<u8>, Error> {
     let mut response = vec![CTAP2_OK];
     let mut encoder = Encoder::new(&mut response);
+    encoder.map(if total.is_some() { 6 } else { 5 })?.u8(6)?;
+    encode_user(&mut encoder, credential, true)?;
+    encoder.u8(7)?;
+    encode_descriptor(&mut encoder, &credential.credential_id)?;
     encoder
-        .map(if total.is_some() { 6 } else { 5 })
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(6)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .map(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("id")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&credential.user_id)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("name")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str(&credential.user_name)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("displayName")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str(&credential.user_display_name)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(7)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .map(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("id")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&credential.credential_id)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("type")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("public-key")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(8)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-    encoder
+        .u8(8)?
         .writer_mut()
         .extend_from_slice(&credential.public_key_cose);
     if let Some(total) = total {
-        encoder
-            .u8(9)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u64(u64::try_from(total).map_err(|_| Error::from(CKR_DEVICE_ERROR))?)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        encoder.u8(9)?.u64(total as u64)?;
     }
     encoder
-        .u8(10)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(credential.protection as u8)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(12)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(false)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .u8(10)?
+        .u8(credential.protection as u8)?
+        .u8(12)?
+        .bool(false)?;
     Ok(response)
 }
 
@@ -1568,7 +1478,7 @@ fn decode_management_update_user(
         .map_err(|_| CTAP2_ERR_INVALID_CBOR)?
         .ok_or(CTAP2_ERR_INVALID_CBOR)?;
     let mut credential_id = None;
-    let mut request = PreviewRequest::default();
+    let mut request = CredentialRequest::default();
     for _ in 0..count {
         match decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)? {
             2 if credential_id.is_none() => {
@@ -1652,82 +1562,45 @@ fn authenticator_credential_management(
     }
     match request.subcommand {
         1 => credential_management_metadata_response(state),
-        2 => {
-            let mut rps = Vec::new();
-            for credential in state
-                .credentials
-                .iter()
-                .filter(|credential| credential.discoverable)
-            {
-                if !rps.contains(&credential.rp_id) {
-                    rps.push(credential.rp_id.clone());
+        2 | 3 => {
+            let first = request.subcommand == 2;
+            if first {
+                let mut seen = HashSet::new();
+                for (index, credential) in state.credentials.iter().enumerate() {
+                    if credential.discoverable && seen.insert(&credential.rp_id) {
+                        state.rp_enumeration.push_back(index);
+                    }
                 }
             }
-            let Some(first_rp) = rps.first() else {
+            let total = first.then_some(state.rp_enumeration.len());
+            let Some(index) = state.rp_enumeration.pop_front() else {
                 return Ok(vec![CTAP2_ERR_NO_CREDENTIALS]);
             };
-            let credential = state
-                .credentials
-                .iter()
-                .find(|credential| credential.discoverable && credential.rp_id == *first_rp)
-                .cloned()
-                .ok_or(CKR_DEVICE_ERROR)?;
-            let total = rps.len();
-            state.rp_enumeration = rps;
-            state.rp_enumeration_offset = 1;
-            credential_management_rp_response(&credential, Some(total))
+            credential_management_rp_response(&state.credentials[index], total)
         }
-        3 => {
-            let Some(rp_id) = state
-                .rp_enumeration
-                .get(state.rp_enumeration_offset)
-                .cloned()
-            else {
-                return Ok(vec![CTAP2_ERR_NO_CREDENTIALS]);
-            };
-            state.rp_enumeration_offset += 1;
-            let credential = state
-                .credentials
-                .iter()
-                .find(|credential| credential.discoverable && credential.rp_id == rp_id)
-                .ok_or(CKR_DEVICE_ERROR)?;
-            credential_management_rp_response(credential, None)
-        }
-        4 => {
-            let Some(parameters) = request.parameters.as_deref() else {
-                return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]);
-            };
-            let rp_id_hash = match decode_management_rp_id_hash(parameters) {
-                Ok(value) => value,
-                Err(status) => return Ok(vec![status]),
-            };
-            let indices: Vec<usize> = state
-                .credentials
-                .iter()
-                .enumerate()
-                .filter(|(_, credential)| {
-                    credential.discoverable
+        4 | 5 => {
+            let first = request.subcommand == 4;
+            if first {
+                let Some(parameters) = request.parameters.as_deref() else {
+                    return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]);
+                };
+                let rp_id_hash = match decode_management_rp_id_hash(parameters) {
+                    Ok(value) => value,
+                    Err(status) => return Ok(vec![status]),
+                };
+                for (index, credential) in state.credentials.iter().enumerate() {
+                    if credential.discoverable
                         && rp_id_hash == sha256(credential.rp_id.as_bytes()).as_slice()
-                })
-                .map(|(index, _)| index)
-                .collect();
-            let Some(&first) = indices.first() else {
+                    {
+                        state.credential_enumeration.push_back(index);
+                    }
+                }
+            }
+            let total = first.then_some(state.credential_enumeration.len());
+            let Some(index) = state.credential_enumeration.pop_front() else {
                 return Ok(vec![CTAP2_ERR_NO_CREDENTIALS]);
             };
-            let total = indices.len();
-            state.credential_enumeration = indices;
-            state.credential_enumeration_offset = 1;
-            credential_management_credential_response(&state.credentials[first], Some(total))
-        }
-        5 => {
-            let Some(&index) = state
-                .credential_enumeration
-                .get(state.credential_enumeration_offset)
-            else {
-                return Ok(vec![CTAP2_ERR_NO_CREDENTIALS]);
-            };
-            state.credential_enumeration_offset += 1;
-            credential_management_credential_response(&state.credentials[index], None)
+            credential_management_credential_response(&state.credentials[index], total)
         }
         6 => {
             let Some(parameters) = request.parameters.as_deref() else {
@@ -1776,102 +1649,76 @@ fn authenticator_credential_management(
 }
 
 fn encode_ec2(algorithm: i64, curve: u8, public: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut encoded = Vec::new();
+    write_ec2(&mut Encoder::new(&mut encoded), algorithm, curve, public)?;
+    Ok(encoded)
+}
+
+fn write_ec2(
+    encoder: &mut Encoder<&mut Vec<u8>>,
+    algorithm: i64,
+    curve: u8,
+    public: &[u8],
+) -> Result<(), Error> {
     if public.len() < 3 || public[0] != 4 || !(public.len() - 1).is_multiple_of(2) {
-        return Err(CKR_DEVICE_ERROR.into());
+        return Err(Error);
     }
     let coordinate_length = (public.len() - 1) / 2;
-    let mut encoded = Vec::new();
-    Encoder::new(&mut encoded)
-        .map(5)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i64(algorithm)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(curve)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&public[1..1 + coordinate_length])
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&public[1 + coordinate_length..])
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-    Ok(encoded)
+    encoder
+        .map(5)?
+        .u8(1)?
+        .u8(2)?
+        .u8(3)?
+        .i64(algorithm)?
+        .i8(-1)?
+        .u8(curve)?
+        .i8(-2)?
+        .bytes(&public[1..1 + coordinate_length])?
+        .i8(-3)?
+        .bytes(&public[1 + coordinate_length..])?;
+    Ok(())
 }
 
 fn encode_akp(algorithm: i64, public: &[u8]) -> Result<Vec<u8>, Error> {
     let mut encoded = Vec::new();
     Encoder::new(&mut encoded)
-        .map(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(7)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i64(algorithm)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(public)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(3)?
+        .u8(1)?
+        .u8(7)?
+        .u8(3)?
+        .i64(algorithm)?
+        .i8(-1)?
+        .bytes(public)?;
     Ok(encoded)
 }
 
 fn encode_okp(algorithm: i64, curve: u8, public: &[u8]) -> Result<Vec<u8>, Error> {
     let mut encoded = Vec::new();
     Encoder::new(&mut encoded)
-        .map(4)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i64(algorithm)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(curve)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(public)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(4)?
+        .u8(1)?
+        .u8(1)?
+        .u8(3)?
+        .i64(algorithm)?
+        .i8(-1)?
+        .u8(curve)?
+        .i8(-2)?
+        .bytes(public)?;
     Ok(encoded)
 }
 
 fn encode_rsa(algorithm: i64, modulus: &[u8], exponent: &[u8]) -> Result<Vec<u8>, Error> {
     let mut encoded = Vec::new();
     Encoder::new(&mut encoded)
-        .map(4)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i64(algorithm)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(modulus)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(exponent)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(4)?
+        .u8(1)?
+        .u8(3)?
+        .u8(3)?
+        .i64(algorithm)?
+        .i8(-1)?
+        .bytes(modulus)?
+        .i8(-2)?
+        .bytes(exponent)?;
     Ok(encoded)
 }
 
@@ -1906,64 +1753,32 @@ fn authenticator_data(
     data.extend_from_slice(&[0x50; 16]);
     data.extend_from_slice(
         &u16::try_from(credential_id.len())
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+            .map_err(|_| Error)?
             .to_be_bytes(),
     );
     data.extend_from_slice(credential_id);
     data.extend_from_slice(public_key_cose);
     if count > 0 {
         let mut encoder = Encoder::new(&mut data);
-        encoder.map(count).map_err(|_| Error)?;
+        encoder.map(count)?;
         if let Some(policy) = extensions.protection {
-            encoder
-                .str("credProtect")
-                .map_err(|_| Error)?
-                .u8(policy as u8)
-                .map_err(|_| Error)?;
+            encoder.str("credProtect")?.u8(policy as u8)?;
         }
         if let Some(preview) = extensions.preview {
-            encoder.str("previewSign").map_err(|_| Error)?;
+            encoder.str("previewSign")?;
             encoder.writer_mut().extend_from_slice(preview);
         }
         if let Some(length) = extensions.min_pin {
-            encoder
-                .str("minPinLength")
-                .map_err(|_| Error)?
-                .u8(length)
-                .map_err(|_| Error)?;
+            encoder.str("minPinLength")?.u8(length)?;
         }
     }
     Ok(data)
 }
 
 fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Result<Vec<u8>, Error> {
-    let request = match decode_preview_request(payload, false) {
-        Ok(request) => request,
+    let (request, client_data_hash, user_verified) = match state.authorize_credential(payload, MC) {
+        Ok(authorized) => authorized,
         Err(status) => return Ok(vec![status]),
-    };
-    let client_data_hash = request
-        .client_data_hash
-        .as_deref()
-        .ok_or(CKR_DEVICE_ERROR)?;
-    if client_data_hash.len() != 32 {
-        return Ok(vec![CTAP2_ERR_INVALID_CBOR]);
-    }
-    let user_verified = match (request.protocol, request.pin_uv_auth.as_deref()) {
-        (Some(protocol), Some(auth)) => {
-            if let Err(status) = state.authorize_operation(
-                protocol,
-                MC,
-                request.rp_id.as_deref().ok_or(CKR_DEVICE_ERROR)?,
-                client_data_hash,
-                auth,
-            ) {
-                return Ok(vec![status]);
-            }
-            true
-        }
-        (None, None) if state.policy.always_uv => return Ok(vec![CTAP2_ERR_PUAT_REQUIRED]),
-        (None, None) => false,
-        _ => return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]),
     };
     // Only platform-managed enterprise attestation is available. A vendor
     // request has no preconfigured RP list and uses ordinary attestation.
@@ -1979,7 +1794,7 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     let Some(algorithm) = state.select_credential_algorithm(&request.algorithms) else {
         return Ok(vec![CTAP2_ERR_UNSUPPORTED_ALGORITHM]);
     };
-    let rp_id = request.rp_id.ok_or(CKR_DEVICE_ERROR)?;
+    let rp_id = request.rp_id.ok_or(Error)?;
     if request.credential_ids.iter().any(|credential_id| {
         state.credentials.iter().any(|credential| {
             credential.credential_id == *credential_id
@@ -2002,7 +1817,7 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     }
     let credential_id = loop {
         let mut candidate = vec![0_u8; 32];
-        getrandom::fill(&mut candidate).map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        getrandom::fill(&mut candidate).map_err(|_| Error)?;
         if !state
             .credentials
             .iter()
@@ -2027,23 +1842,14 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     let (extension_output, unsigned_extension, preview) = if request.preview_requested {
         let mut algorithm_output = Vec::new();
         Encoder::new(&mut algorithm_output)
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(3)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .i64(-65_539)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+            .map(1)?
+            .u8(3)?
+            .i64(-65_539)?;
         let mut signing_key_handle = vec![0_u8; 48];
-        getrandom::fill(&mut signing_key_handle).map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-        let seed = crate::preview_sign::seed_cose().map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        getrandom::fill(&mut signing_key_handle).map_err(|_| Error)?;
+        let seed = crate::preview_sign::seed_cose().map_err(|_| Error)?;
         let mut policy_output = Vec::new();
-        Encoder::new(&mut policy_output)
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(4)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        Encoder::new(&mut policy_output).map(1)?.u8(4)?.u8(1)?;
         let inner_auth_data = authenticator_data(
             &rp_id,
             &signing_key_handle,
@@ -2057,20 +1863,14 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         )?;
         let mut attestation = Vec::new();
         Encoder::new(&mut attestation)
-            .map(3)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("packed")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(2)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&inner_auth_data)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(3)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+            .map(3)?
+            .u8(1)?
+            .str("packed")?
+            .u8(2)?
+            .bytes(&inner_auth_data)?
+            .u8(3)?
             .writer_mut()
-            .extend_from_slice(&identity.statement(&inner_auth_data, client_data_hash)?);
+            .extend_from_slice(&identity.statement(&inner_auth_data, &client_data_hash)?);
         (
             Some(algorithm_output),
             Some(attestation),
@@ -2086,8 +1886,9 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         RegistrationExtensions {
             preview: extension_output.as_deref(),
             protection: request.protection,
-            min_pin: (request.min_pin_requested && state.policy.min_pin_rps.contains(&rp_id))
-                .then_some(state.policy.min_pin),
+            min_pin: (request.min_pin_requested
+                && state.policy.min_pin_rps.iter().any(|rp| rp == &rp_id))
+            .then_some(state.policy.min_pin),
         },
         0,
         user_verified,
@@ -2095,41 +1896,25 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     let mut response = vec![CTAP2_OK];
     let mut encoder = Encoder::new(&mut response);
     encoder
-        .map(3 + u64::from(enterprise) + u64::from(unsigned_extension.is_some()))
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("packed")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&outer_auth_data)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map(3 + u64::from(enterprise) + u64::from(unsigned_extension.is_some()))?
+        .u8(1)?
+        .str("packed")?
+        .u8(2)?
+        .bytes(&outer_auth_data)?
+        .u8(3)?
         .writer_mut()
-        .extend_from_slice(&identity.statement(&outer_auth_data, client_data_hash)?);
+        .extend_from_slice(&identity.statement(&outer_auth_data, &client_data_hash)?);
     if enterprise {
-        encoder
-            .u8(4)
-            .map_err(|_| Error)?
-            .bool(true)
-            .map_err(|_| Error)?;
+        encoder.u8(4)?.bool(true)?;
     }
     if let Some(attestation) = unsigned_extension {
         encoder
-            .u8(6)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("previewSign")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(7)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&attestation)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+            .u8(6)?
+            .map(1)?
+            .str("previewSign")?
+            .map(1)?
+            .u8(7)?
+            .bytes(&attestation)?;
     }
     state.credentials.push(ResidentCredential {
         rp_id,
@@ -2151,36 +1936,12 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
 }
 
 fn authenticator_get_assertion(state: &mut FidoState, payload: &[u8]) -> Result<Vec<u8>, Error> {
-    let request = match decode_preview_request(payload, true) {
-        Ok(request) => request,
+    let (request, client_data_hash, user_verified) = match state.authorize_credential(payload, GA) {
+        Ok(authorized) => authorized,
         Err(status) => return Ok(vec![status]),
     };
-    let client_data_hash = request
-        .client_data_hash
-        .as_deref()
-        .ok_or(CKR_DEVICE_ERROR)?;
-    if client_data_hash.len() != 32 {
-        return Ok(vec![CTAP2_ERR_INVALID_CBOR]);
-    }
-    let user_verified = match (request.protocol, request.pin_uv_auth.as_deref()) {
-        (Some(protocol), Some(auth)) => {
-            if let Err(status) = state.authorize_operation(
-                protocol,
-                GA,
-                request.rp_id.as_deref().ok_or(CKR_DEVICE_ERROR)?,
-                client_data_hash,
-                auth,
-            ) {
-                return Ok(vec![status]);
-            }
-            true
-        }
-        (None, None) if state.policy.always_uv => return Ok(vec![CTAP2_ERR_PUAT_REQUIRED]),
-        (None, None) => false,
-        _ => return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]),
-    };
-    let rp_id = request.rp_id.as_deref().ok_or(CKR_DEVICE_ERROR)?;
-    let candidates: Vec<usize> = state
+    let rp_id = request.rp_id.as_deref().ok_or(Error)?;
+    let mut candidates: VecDeque<usize> = state
         .credentials
         .iter()
         .enumerate()
@@ -2197,14 +1958,14 @@ fn authenticator_get_assertion(state: &mut FidoState, payload: &[u8]) -> Result<
         })
         .map(|(index, _)| index)
         .collect();
-    let Some(&index) = candidates.first() else {
+    let Some(index) = candidates.pop_front() else {
         if !request.preview_requested && request.signing_key_handle.is_none() {
             for handle in &request.credential_ids {
                 if let Some(response) = u2f::assertion(
                     state,
                     handle,
                     rp_id,
-                    client_data_hash,
+                    &client_data_hash,
                     request.user_presence.unwrap_or(true),
                     user_verified,
                 )? {
@@ -2226,81 +1987,60 @@ fn authenticator_get_assertion(state: &mut FidoState, payload: &[u8]) -> Result<
         let signing_key = CredentialPrivateKey {
             algorithm: FidoCredentialAlgorithm::Esp256,
             key: crate::preview_sign::derive_signing_key(
-                request.additional_args.as_deref().ok_or(CKR_DEVICE_ERROR)?,
+                request.additional_args.as_deref().ok_or(Error)?,
             )
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?,
+            .map_err(|_| Error)?,
         };
         let signature = signing_key.sign(SigningInput::Prehash(
-            request.to_be_signed.as_deref().ok_or(CKR_DEVICE_ERROR)?,
+            request.to_be_signed.as_deref().ok_or(Error)?,
         ))?;
         let mut extensions = Vec::new();
         Encoder::new(&mut extensions)
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("previewSign")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(6)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&signature)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+            .map(1)?
+            .str("previewSign")?
+            .map(1)?
+            .u8(6)?
+            .bytes(&signature)?;
         let mut auth_data = sha256(credential.rp_id.as_bytes());
         auth_data.push(0x84 | u8::from(request.user_presence.unwrap_or(true)));
         auth_data.extend_from_slice(&1_u32.to_be_bytes());
         auth_data.extend_from_slice(&extensions);
-        let mut response = vec![CTAP2_OK];
-        Encoder::new(&mut response)
-            .map(3)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .map(2)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("id")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&credential.credential_id)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("type")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("public-key")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(2)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&auth_data)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u8(3)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&[0; 64])
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-        return Ok(response);
+        return assertion_response(&credential.credential_id, &auth_data, &[0; 64], 0);
     }
 
-    let total = if request.credential_ids.is_empty() && candidates.len() > 1 {
-        Some(candidates.len())
+    let total = if request.credential_ids.is_empty() && !candidates.is_empty() {
+        let total = candidates.len() + 1;
+        state.assertion_enumeration = candidates;
+        state.assertion_client_data_hash = client_data_hash;
+        Some(total)
     } else {
         None
     };
-    if total.is_some() {
-        state.assertion_enumeration = candidates;
-        state.assertion_enumeration_offset = 1;
-        state.assertion_client_data_hash = client_data_hash.to_vec();
-    }
     state.assertion_user_verified = user_verified;
     state.assertion_user_present = request.user_presence.unwrap_or(true);
-    standard_assertion_response(state, index, client_data_hash, total)
+    standard_assertion_response(state, index, &client_data_hash, total)
 }
 
 fn authenticator_get_next_assertion(state: &mut FidoState) -> Result<Vec<u8>, Error> {
-    let Some(&index) = state
-        .assertion_enumeration
-        .get(state.assertion_enumeration_offset)
-    else {
+    let Some(index) = state.assertion_enumeration.pop_front() else {
         return Ok(vec![CTAP2_ERR_NO_CREDENTIALS]);
     };
-    state.assertion_enumeration_offset += 1;
-    let client_data_hash = state.assertion_client_data_hash.clone();
+    let client_data_hash = state.assertion_client_data_hash;
     standard_assertion_response(state, index, &client_data_hash, None)
+}
+
+fn assertion_response(
+    id: &[u8],
+    auth_data: &[u8],
+    signature: &[u8],
+    extra_fields: u64,
+) -> Result<Vec<u8>, Error> {
+    let mut response = vec![CTAP2_OK];
+    let mut encoder = Encoder::new(&mut response);
+    encoder.map(3 + extra_fields)?.u8(1)?;
+    encode_descriptor(&mut encoder, id)?;
+    encoder.u8(2)?.bytes(auth_data)?.u8(3)?.bytes(signature)?;
+    Ok(response)
 }
 
 fn standard_assertion_response(
@@ -2309,9 +2049,8 @@ fn standard_assertion_response(
     client_data_hash: &[u8],
     total: Option<usize>,
 ) -> Result<Vec<u8>, Error> {
-    let credential = state.credentials.get_mut(index).ok_or(CKR_DEVICE_ERROR)?;
+    let credential = state.credentials.get_mut(index).ok_or(Error)?;
     let include_user = credential.discoverable;
-    let user_fields = if state.assertion_user_verified { 3 } else { 1 };
     credential.counter = credential.counter.saturating_add(1);
     let mut auth_data = sha256(credential.rp_id.as_bytes());
     auth_data.push(
@@ -2324,59 +2063,19 @@ fn standard_assertion_response(
     let signature = credential
         .private_key
         .sign(SigningInput::Message(&signed))?;
-    let mut response = vec![CTAP2_OK];
+    let mut response = assertion_response(
+        &credential.credential_id,
+        &auth_data,
+        &signature,
+        u64::from(include_user) + u64::from(total.is_some()),
+    )?;
     let mut encoder = Encoder::new(&mut response);
-    encoder
-        .map(3 + u64::from(include_user) + u64::from(total.is_some()))
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .map(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("id")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&credential.credential_id)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("type")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("public-key")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&auth_data)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&signature)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
     if include_user {
-        encoder
-            .u8(4)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .map(user_fields)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("id")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .bytes(&credential.user_id)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-        if state.assertion_user_verified {
-            encoder
-                .str("name")
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-                .str(&credential.user_name)
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-                .str("displayName")
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-                .str(&credential.user_display_name)
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-        }
+        encoder.u8(4)?;
+        encode_user(&mut encoder, credential, state.assertion_user_verified)?;
     }
     if let Some(total) = total {
-        encoder
-            .u8(5)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .u64(u64::try_from(total).map_err(|_| Error::from(CKR_DEVICE_ERROR))?)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        encoder.u8(5)?.u64(total as u64)?;
     }
     state.persistent_change = true;
     Ok(response)
@@ -2389,38 +2088,23 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
     let configurable = state.permissioned_pin_uv_auth_tokens;
     let u2f = state.u2f_enabled && !state.policy.always_uv;
     encoder
-        .map(if configurable { 12 } else { 10 })
-        .map_err(|_| Error)?
-        .u8(1)
-        .map_err(|_| Error)?
-        .array(if u2f { 3 } else { 2 })
-        .map_err(|_| Error)?;
+        .map(if configurable { 12 } else { 10 })?
+        .u8(1)?
+        .array(if u2f { 3 } else { 2 })?;
     if u2f {
-        encoder.str("U2F_V2").map_err(|_| Error)?;
+        encoder.str("U2F_V2")?;
     }
     encoder
-        .str("FIDO_2_0")
-        .map_err(|_| Error)?
-        .str("FIDO_2_1")
-        .map_err(|_| Error)?
-        .u8(2)
-        .map_err(|_| Error)?
-        .array(if configurable { 3 } else { 2 })
-        .map_err(|_| Error)?
-        .str("credProtect")
-        .map_err(|_| Error)?
-        .str("previewSign")
-        .map_err(|_| Error)?;
+        .str("FIDO_2_0")?
+        .str("FIDO_2_1")?
+        .u8(2)?
+        .array(if configurable { 3 } else { 2 })?
+        .str("credProtect")?
+        .str("previewSign")?;
     if configurable {
-        encoder.str("minPinLength").map_err(|_| Error)?;
+        encoder.str("minPinLength")?;
     }
-    encoder
-        .u8(3)
-        .map_err(|_| Error)?
-        .bytes(&[0x50; 16])
-        .map_err(|_| Error)?
-        .u8(4)
-        .map_err(|_| Error)?;
+    encoder.u8(3)?.bytes(&[0x50; 16])?.u8(4)?;
     // Keep CTAP canonical CBOR order (encoded length, then lexical order).
     let options = [
         (
@@ -2440,86 +2124,42 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
         ("pinUvAuthToken", Some(configurable)),
         ("setMinPINLength", configurable.then_some(true)),
     ];
-    encoder
-        .map(options.iter().filter(|(_, v)| v.is_some()).count() as u64)
-        .map_err(|_| Error)?;
+    encoder.map(options.iter().filter(|(_, v)| v.is_some()).count() as u64)?;
     for (name, value) in options {
         if let Some(value) = value {
-            encoder
-                .str(name)
-                .map_err(|_| Error)?
-                .bool(value)
-                .map_err(|_| Error)?;
+            encoder.str(name)?.bool(value)?;
         }
     }
     encoder
-        .u8(5)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u16(MAX_CTAP_MESSAGE_SIZE)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(6)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .array(
-            u64::try_from(state.pin_uv_auth_protocols.len())
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?,
-        )
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .u8(5)?
+        .u16(MAX_CTAP_MESSAGE_SIZE)?
+        .u8(6)?
+        .array(state.pin_uv_auth_protocols.len() as u64)?;
     for protocol in &state.pin_uv_auth_protocols {
-        encoder
-            .u8(*protocol)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        encoder.u8(*protocol)?;
     }
     encoder
-        .u8(9)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .array(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("usb")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(10)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .array(
-            u64::try_from(state.credential_algorithms.len())
-                .map_err(|_| Error::from(CKR_DEVICE_ERROR))?,
-        )
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .u8(9)?
+        .array(1)?
+        .str("usb")?
+        .u8(10)?
+        .array(state.credential_algorithms.len() as u64)?;
     for algorithm in &state.credential_algorithms {
         encoder
-            .map(2)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("alg")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .i64(algorithm.cose_identifier())
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("type")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("public-key")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+            .map(2)?
+            .str("alg")?
+            .i64(algorithm.cose_identifier())?
+            .str("type")?
+            .str("public-key")?;
     }
     if configurable {
-        encoder
-            .u8(12)
-            .map_err(|_| Error)?
-            .bool(state.policy.force_change)
-            .map_err(|_| Error)?;
+        encoder.u8(12)?.bool(state.policy.force_change)?;
     }
-    encoder
-        .u8(13)
-        .map_err(|_| Error)?
-        .u8(state.policy.min_pin)
-        .map_err(|_| Error)?;
+    encoder.u8(13)?.u8(state.policy.min_pin)?;
     if configurable {
-        encoder
-            .u8(16)
-            .map_err(|_| Error)?
-            .u8(config::MAX_RP_IDS)
-            .map_err(|_| Error)?;
+        encoder.u8(16)?.u8(config::MAX_RP_IDS)?;
     }
-    encoder
-        .u8(25)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&encrypted_identifier)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+    encoder.u8(25)?.bytes(&encrypted_identifier)?;
     Ok(response)
 }
 
@@ -2534,10 +2174,10 @@ fn encrypted_device_identifier(state: &FidoState) -> Result<Vec<u8>, Error> {
         b"encIdentifier",
         key.len(),
     )
-    .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+    .map_err(|_| Error)?;
     key.copy_from_slice(&derived);
     let mut iv = [0u8; AES_BLOCK_SIZE];
-    getrandom::fill(&mut iv).map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+    getrandom::fill(&mut iv).map_err(|_| Error)?;
     let ciphertext = aes_cbc(
         key.as_ref(),
         &iv,
@@ -2587,16 +2227,11 @@ fn authenticator_client_pin(state: &mut FidoState, payload: &[u8]) -> Result<Vec
 fn pin_retries_response(state: &FidoState) -> Result<Vec<u8>, Error> {
     let mut response = vec![CTAP2_OK];
     Encoder::new(&mut response)
-        .map(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(state.pin_retries)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(4)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(state.consecutive_pin_failures >= 3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(2)?
+        .u8(3)?
+        .u8(state.pin_retries)?
+        .u8(4)?
+        .bool(state.consecutive_pin_failures >= 3)?;
     Ok(response)
 }
 
@@ -2709,23 +2344,19 @@ fn decode_cose_key(decoder: &mut minicbor::Decoder<'_>) -> Result<Vec<u8>, u8> {
 }
 
 fn key_agreement_response(state: &mut FidoState) -> Result<Vec<u8>, Error> {
-    let secret = SoftwareSigningKey::generate_for_kind(KeyKind::Ec(EcCurve::P256))
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+    let secret =
+        SoftwareSigningKey::generate_for_kind(KeyKind::Ec(EcCurve::P256)).map_err(|_| Error)?;
     let SoftwarePublicKey::Ec {
         uncompressed: public,
         ..
     } = secret.public_key()
     else {
-        return Err(Error::from(CKR_DEVICE_ERROR));
+        return Err(Error);
     };
     let mut response = vec![CTAP2_OK];
     let mut encoder = Encoder::new(&mut response);
-    encoder
-        .map(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-    encode_cose_key(&mut encoder, &public[1..33], &public[33..])?;
+    encoder.map(1)?.u8(1)?;
+    write_ec2(&mut encoder, -25, 1, &public)?;
     state.key_agreement = Some(secret);
     Ok(response)
 }
@@ -2734,7 +2365,7 @@ fn set_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>, 
     if state.pin.is_some() {
         return Ok(vec![CTAP2_ERR_PIN_POLICY_VIOLATION]);
     }
-    let protocol = request.protocol.ok_or(CKR_DEVICE_ERROR)?;
+    let protocol = request.protocol.ok_or(Error)?;
     let shared = match shared_secret(state, request.peer.as_ref(), protocol) {
         Ok(shared) => shared,
         Err(status) => return Ok(vec![status]),
@@ -2746,18 +2377,7 @@ fn set_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>, 
     if !authenticate(protocol, &shared[..32], &encrypted, request.auth.as_deref()) {
         return Ok(vec![CTAP2_ERR_PIN_AUTH_INVALID]);
     }
-    let plaintext = match decrypt(protocol, &shared, &encrypted) {
-        Ok(value) => value,
-        Err(status) => return Ok(vec![status]),
-    };
-    let Some(pin) = padded_pin(&plaintext, state.policy.min_pin) else {
-        return Ok(vec![CTAP2_ERR_PIN_POLICY_VIOLATION]);
-    };
-    state.pin = Some(Zeroizing::new(pin));
-    state.invalidate_pin_tokens()?;
-    state.key_agreement = None;
-    state.persistent_change = true;
-    Ok(vec![CTAP2_OK])
+    install_pin(state, protocol, &shared, &encrypted)
 }
 
 fn change_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>, Error> {
@@ -2767,7 +2387,7 @@ fn change_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8
     if let Some(status) = state.pin_block_status() {
         return Ok(vec![status]);
     }
-    let protocol = request.protocol.ok_or(CKR_DEVICE_ERROR)?;
+    let protocol = request.protocol.ok_or(Error)?;
     let shared = match shared_secret(state, request.peer.as_ref(), protocol) {
         Ok(shared) => shared,
         Err(status) => return Ok(vec![status]),
@@ -2789,7 +2409,16 @@ fn change_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8
     if let Err(status) = state.verify_pin_hash(protocol, &shared, &old_hash) {
         return Ok(vec![status]);
     }
-    let plaintext = match decrypt(protocol, &shared, &new_pin) {
+    install_pin(state, protocol, &shared, &new_pin)
+}
+
+fn install_pin(
+    state: &mut FidoState,
+    protocol: u8,
+    shared: &[u8],
+    new_pin: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let plaintext = match decrypt(protocol, shared, new_pin) {
         Ok(value) => value,
         Err(status) => return Ok(vec![status]),
     };
@@ -2807,8 +2436,6 @@ fn change_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8
     state.policy.force_change = false;
     state.pin = Some(Zeroizing::new(pin));
     state.invalidate_pin_tokens()?;
-    state.key_agreement = None;
-    state.persistent_change = true;
     Ok(vec![CTAP2_OK])
 }
 
@@ -2844,7 +2471,7 @@ fn pin_token(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>
     if let Some(status) = state.pin_block_status() {
         return Ok(vec![status]);
     }
-    let protocol = request.protocol.ok_or(CKR_DEVICE_ERROR)?;
+    let protocol = request.protocol.ok_or(Error)?;
     let shared = match shared_secret(state, request.peer.as_ref(), protocol) {
         Ok(shared) => shared,
         Err(status) => return Ok(vec![status]),
@@ -2874,12 +2501,9 @@ fn pin_token(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>
     };
     let mut response = vec![CTAP2_OK];
     Encoder::new(&mut response)
-        .map(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(&encrypted)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map(1)?
+        .u8(2)?
+        .bytes(&encrypted)?;
     state.key_agreement = None;
     Ok(response)
 }
@@ -2927,33 +2551,6 @@ fn shared_secret(
     }
 }
 
-fn encode_cose_key(encoder: &mut Encoder<&mut Vec<u8>>, x: &[u8], y: &[u8]) -> Result<(), Error> {
-    encoder
-        .map(5)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-25)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(x)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .i8(-3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bytes(y)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-    Ok(())
-}
-
 fn decrypt(protocol: u8, key: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, u8> {
     let result = match protocol {
         1 if key.len() == 32
@@ -2982,7 +2579,7 @@ fn decrypt(protocol: u8, key: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<
 
 fn encrypt(protocol: u8, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
     if !plaintext.len().is_multiple_of(AES_BLOCK_SIZE) {
-        return Err(CKR_DEVICE_ERROR.into());
+        return Err(Error);
     }
     match protocol {
         1 if key.len() == 32 => Ok(aes_cbc(
@@ -2993,13 +2590,13 @@ fn encrypt(protocol: u8, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error>
         )?),
         2 if key.len() == 64 => {
             let mut iv = [0u8; AES_BLOCK_SIZE];
-            getrandom::fill(&mut iv).map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+            getrandom::fill(&mut iv).map_err(|_| Error)?;
             let ciphertext = aes_cbc(&key[32..], &iv, plaintext, Direction::Encrypt)?;
             let mut output = iv.to_vec();
             output.extend_from_slice(&ciphertext);
             Ok(output)
         }
-        _ => Err(CKR_DEVICE_ERROR.into()),
+        _ => Err(Error),
     }
 }
 
@@ -3054,8 +2651,8 @@ mod tests {
         for head in 0..=255 {
             let input = [head, 1, 0x41, 0x01, 2, 0xa0, 3, 0x80];
             for end in 0..=input.len() {
-                let _ = super::decode_preview_request(&input[..end], true);
-                let _ = super::decode_preview_request(&input[..end], false);
+                let _ = super::decode_credential_request(&input[..end], GA);
+                let _ = super::decode_credential_request(&input[..end], MC);
                 let _ = super::decode_subcommand(&input[..end]);
             }
         }
@@ -3294,7 +2891,7 @@ mod tests {
             .unwrap()
             .u8(3)
             .unwrap();
-        encode_cose_key(&mut encoder, &point[1..33], &point[33..]).unwrap();
+        write_ec2(&mut encoder, -25, 1, &point).unwrap();
         if subcommand == 4 {
             let mut padded = [0u8; 64];
             padded[..6].copy_from_slice(b"654321");
@@ -3952,13 +3549,13 @@ mod tests {
         );
 
         assert_eq!(
-            exchange_with_vector_authorization(&mut state, &management_request(2, None))[0],
-            CTAP2_OK
+            exchange_with_vector_authorization(&mut state, &management_request(2, None)),
+            credential_management_rp_response(&state.credentials[0], Some(2)).unwrap()
         );
         let next_rp = management_request(3, None);
         assert_eq!(
-            exchange_with_vector_authorization(&mut state, &next_rp)[0],
-            CTAP2_OK
+            exchange_with_vector_authorization(&mut state, &next_rp),
+            credential_management_rp_response(&state.credentials[2], None).unwrap()
         );
         assert_eq!(
             exchange_with_vector_authorization(&mut state, &next_rp),
@@ -3977,13 +3574,13 @@ mod tests {
             exchange_with_vector_authorization(
                 &mut state,
                 &management_request(4, Some(&parameters))
-            )[0],
-            CTAP2_OK
+            ),
+            credential_management_credential_response(&state.credentials[0], Some(2)).unwrap()
         );
         let next_credential = management_request(5, None);
         assert_eq!(
-            exchange_with_vector_authorization(&mut state, &next_credential)[0],
-            CTAP2_OK
+            exchange_with_vector_authorization(&mut state, &next_credential),
+            credential_management_credential_response(&state.credentials[1], None).unwrap()
         );
         assert_eq!(
             exchange_with_vector_authorization(&mut state, &next_credential),

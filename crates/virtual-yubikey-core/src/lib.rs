@@ -7,6 +7,7 @@
 #[cfg(unix)]
 pub mod storage;
 
+mod cbor;
 mod certificate;
 mod crypto;
 mod fido;
@@ -21,6 +22,7 @@ mod presence;
 mod preview_sign;
 mod secure_channel;
 mod security_domain;
+mod tlv;
 use software_key_core::{
     post_quantum::MlDsaParameterSet,
     software_signing::{EcCurve, EdwardsCurve, KeyKind, SignatureScheme},
@@ -80,6 +82,25 @@ pub enum FidoCredentialAlgorithm {
 }
 
 impl FidoCredentialAlgorithm {
+    // In default preference order.
+    const ALL: [Self; 15] = [
+        Self::Es256,
+        Self::Esp256,
+        Self::Ed25519,
+        Self::Esp384,
+        Self::Esp512,
+        Self::Es256K,
+        Self::Ps256,
+        Self::Ps384,
+        Self::Ps512,
+        Self::Rs256,
+        Self::Rs384,
+        Self::Rs512,
+        Self::MlDsa44,
+        Self::MlDsa65,
+        Self::MlDsa87,
+    ];
+
     pub const fn cose_identifier(self) -> i64 {
         match self {
             Self::Es256 => -7,
@@ -121,64 +142,21 @@ impl FidoCredentialAlgorithm {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "es256" => Some(Self::Es256),
-            "esp256" => Some(Self::Esp256),
-            "ed25519" => Some(Self::Ed25519),
-            "esp384" => Some(Self::Esp384),
-            "esp512" => Some(Self::Esp512),
-            "es256k" => Some(Self::Es256K),
-            "ps256" => Some(Self::Ps256),
-            "ps384" => Some(Self::Ps384),
-            "ps512" => Some(Self::Ps512),
-            "rs256" => Some(Self::Rs256),
-            "rs384" => Some(Self::Rs384),
-            "rs512" => Some(Self::Rs512),
-            "ml-dsa-44" => Some(Self::MlDsa44),
-            "ml-dsa-65" => Some(Self::MlDsa65),
-            "ml-dsa-87" => Some(Self::MlDsa87),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.name() == name)
     }
 
     pub fn from_cose_identifier(identifier: i64) -> Option<Self> {
-        match identifier {
-            -7 => Some(Self::Es256),
-            -9 => Some(Self::Esp256),
-            -19 => Some(Self::Ed25519),
-            -51 => Some(Self::Esp384),
-            -52 => Some(Self::Esp512),
-            -47 => Some(Self::Es256K),
-            -37 => Some(Self::Ps256),
-            -38 => Some(Self::Ps384),
-            -39 => Some(Self::Ps512),
-            -257 => Some(Self::Rs256),
-            -258 => Some(Self::Rs384),
-            -259 => Some(Self::Rs512),
-            -48 => Some(Self::MlDsa44),
-            -49 => Some(Self::MlDsa65),
-            -50 => Some(Self::MlDsa87),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.cose_identifier() == identifier)
     }
 
     pub const fn ml_dsa_parameter_set(self) -> Option<MlDsaParameterSet> {
-        match self {
-            Self::Es256
-            | Self::Esp256
-            | Self::Ed25519
-            | Self::Esp384
-            | Self::Esp512
-            | Self::Es256K
-            | Self::Ps256
-            | Self::Ps384
-            | Self::Ps512
-            | Self::Rs256
-            | Self::Rs384
-            | Self::Rs512 => None,
-            Self::MlDsa44 => Some(MlDsaParameterSet::MlDsa44),
-            Self::MlDsa65 => Some(MlDsaParameterSet::MlDsa65),
-            Self::MlDsa87 => Some(MlDsaParameterSet::MlDsa87),
+        match self.software_key_kind() {
+            KeyKind::MlDsa(parameters) => Some(parameters),
+            _ => None,
         }
     }
 
@@ -360,23 +338,7 @@ impl FidoConfiguration {
             initial_pin: Some(b"123456".to_vec()),
             pin_uv_auth_protocols: vec![2, 1],
             permissioned_pin_uv_auth_tokens: true,
-            credential_algorithms: vec![
-                FidoCredentialAlgorithm::Es256,
-                FidoCredentialAlgorithm::Esp256,
-                FidoCredentialAlgorithm::Ed25519,
-                FidoCredentialAlgorithm::Esp384,
-                FidoCredentialAlgorithm::Esp512,
-                FidoCredentialAlgorithm::Es256K,
-                FidoCredentialAlgorithm::Ps256,
-                FidoCredentialAlgorithm::Ps384,
-                FidoCredentialAlgorithm::Ps512,
-                FidoCredentialAlgorithm::Rs256,
-                FidoCredentialAlgorithm::Rs384,
-                FidoCredentialAlgorithm::Rs512,
-                FidoCredentialAlgorithm::MlDsa44,
-                FidoCredentialAlgorithm::MlDsa65,
-                FidoCredentialAlgorithm::MlDsa87,
-            ],
+            credential_algorithms: FidoCredentialAlgorithm::ALL.to_vec(),
         }
     }
 
@@ -1033,46 +995,23 @@ impl VirtualYubiKey {
         let fido = self.fido_persistent_state()?;
         let openpgp = self.openpgp.persistent_state()?;
         let management = self.management.persistent_state()?;
-        let mut encoded = Vec::new();
-        let mut encoder = minicbor::Encoder::new(&mut encoded);
-        encoder
-            .map(8)
-            .map_err(|_| "cannot encode persistent device state")?
-            .u8(1)
-            .map_err(|_| "cannot encode persistent device state")?
-            .u8(Self::PERSISTENT_STATE_VERSION)
-            .map_err(|_| "cannot encode persistent device state")?
-            .u8(2)
-            .map_err(|_| "cannot encode persistent device state")?
-            .bytes(&piv)
-            .map_err(|_| "cannot encode persistent device state")?
-            .u8(3)
-            .map_err(|_| "cannot encode persistent device state")?
-            .bytes(&hsmauth)
-            .map_err(|_| "cannot encode persistent device state")?
-            .u8(4)
-            .map_err(|_| "cannot encode persistent device state")?
-            .bytes(&security_domain)
-            .map_err(|_| "cannot encode persistent device state")?
-            .u8(5)
-            .map_err(|_| "cannot encode persistent device state")?
-            .bytes(&fido)
-            .map_err(|_| "cannot encode persistent device state")?;
-        encoder
-            .u8(6)
-            .map_err(|_| "encode OpenPGP state")?
-            .bytes(&openpgp)
-            .map_err(|_| "encode OpenPGP state")?
-            .u8(7)
-            .map_err(|_| "encode Management state")?
-            .bytes(&management)
-            .map_err(|_| "encode Management state")?;
-        encoder
-            .u8(8)
-            .map_err(|_| "encode OATH state")?
-            .bytes(&self.oath.persistent_state()?)
-            .map_err(|_| "encode OATH state")?;
-        Ok(encoded)
+        crate::cbor::encode_state(|encoder| {
+            encoder
+                .map(8)?
+                .u8(1)?
+                .u8(Self::PERSISTENT_STATE_VERSION)?
+                .u8(2)?
+                .bytes(&piv)?
+                .u8(3)?
+                .bytes(&hsmauth)?
+                .u8(4)?
+                .bytes(&security_domain)?
+                .u8(5)?
+                .bytes(&fido)?;
+            encoder.u8(6)?.bytes(&openpgp)?.u8(7)?.bytes(&management)?;
+            encoder.u8(8)?.bytes(&self.oath.persistent_state()?)?;
+            Ok(())
+        })
     }
 
     pub fn scp11b_public_key(&self) -> Vec<u8> {
@@ -1675,6 +1614,20 @@ fn push_tlv(output: &mut Vec<u8>, tag: u8, value: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn advertised_credential_algorithms_round_trip() {
+        use FidoCredentialAlgorithm as Algorithm;
+        let algorithms = FidoConfiguration::default().credential_algorithms;
+        for (index, algorithm) in algorithms.iter().copied().enumerate() {
+            assert!(!algorithms[..index].contains(&algorithm));
+            assert_eq!(Algorithm::from_name(algorithm.name()), Some(algorithm));
+            assert_eq!(
+                Algorithm::from_cose_identifier(algorithm.cose_identifier()),
+                Some(algorithm)
+            );
+        }
+    }
+
     #[test]
     fn legacy_device_storage_initializes_openpgp_and_preserves_existing_applets() {
         let profile = DeviceProfile::yubikey_5_8_ccid(12345678);

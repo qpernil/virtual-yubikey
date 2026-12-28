@@ -232,30 +232,7 @@ pub(super) fn assertion(
     let mut signed = auth_data.clone();
     signed.extend_from_slice(challenge);
     let signature = sign(&key, &signed)?;
-    let mut result = vec![0];
-    minicbor::Encoder::new(&mut result)
-        .map(3)
-        .map_err(|_| Error)?
-        .u8(1)
-        .map_err(|_| Error)?
-        .map(2)
-        .map_err(|_| Error)?
-        .str("id")
-        .map_err(|_| Error)?
-        .bytes(handle)
-        .map_err(|_| Error)?
-        .str("type")
-        .map_err(|_| Error)?
-        .str("public-key")
-        .map_err(|_| Error)?
-        .u8(2)
-        .map_err(|_| Error)?
-        .bytes(&auth_data)
-        .map_err(|_| Error)?
-        .u8(3)
-        .map_err(|_| Error)?
-        .bytes(&signature)
-        .map_err(|_| Error)?;
+    let result = super::assertion_response(handle, &auth_data, &signature, 0)?;
     state.reset_connection();
     Ok(Some(result))
 }

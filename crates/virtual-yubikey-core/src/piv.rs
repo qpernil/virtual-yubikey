@@ -19,9 +19,7 @@ use software_key_core::{
     },
     software_key_agreement::{MontgomeryCurve, SoftwareMontgomeryKey, derive_with_signing_key},
     software_private_key::SoftwarePrivateKey,
-    software_signing::{
-        EcCurve, EdwardsCurve, KeyKind, SignatureScheme, SoftwarePublicKey, SoftwareSigningKey,
-    },
+    software_signing::{EcCurve, EdwardsCurve, KeyKind, SoftwarePublicKey, SoftwareSigningKey},
 };
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use std::{collections::BTreeMap, fmt, str::FromStr};
@@ -221,10 +219,8 @@ impl PivAlgorithm {
     }
 
     const fn ml_dsa_parameter_set(self) -> Option<MlDsaParameterSet> {
-        match self {
-            Self::MlDsa44 => Some(MlDsaParameterSet::MlDsa44),
-            Self::MlDsa65 => Some(MlDsaParameterSet::MlDsa65),
-            Self::MlDsa87 => Some(MlDsaParameterSet::MlDsa87),
+        match self.key_kind() {
+            Some(KeyKind::MlDsa(set)) => Some(set),
             _ => None,
         }
     }
@@ -257,31 +253,6 @@ impl PivAlgorithm {
         }
     }
 
-    const fn signing_algorithm(self) -> Option<SignatureScheme> {
-        match self {
-            Self::Rsa1024 | Self::Rsa2048 | Self::Rsa3072 | Self::Rsa4096 => {
-                Some(SignatureScheme::RsaPkcs1Sha256)
-            }
-            Self::EccP256 => Some(SignatureScheme::EcdsaP256Sha256),
-            Self::EccP384 => Some(SignatureScheme::EcdsaP384Sha384),
-            Self::Ed25519 => Some(SignatureScheme::Ed25519),
-            Self::MlDsa44 => Some(SignatureScheme::MlDsa(MlDsaParameterSet::MlDsa44)),
-            Self::MlDsa65 => Some(SignatureScheme::MlDsa(MlDsaParameterSet::MlDsa65)),
-            Self::MlDsa87 => Some(SignatureScheme::MlDsa(MlDsaParameterSet::MlDsa87)),
-            Self::X25519
-            | Self::MlKem512
-            | Self::MlKem768
-            | Self::MlKem1024
-            | Self::HybridMlKem768P256
-            | Self::HybridMlKem768X25519
-            | Self::CompositeMlDsa44P256
-            | Self::CompositeMlDsa65P384
-            | Self::CompositeMlDsa87P384
-            | Self::CompositeMlDsa44Ed25519
-            | Self::HybridMlKem1024P384 => None,
-        }
-    }
-
     const fn key_kind(self) -> Option<KeyKind> {
         match self {
             Self::Rsa1024 => Some(KeyKind::Rsa { modulus_bits: 1024 }),
@@ -309,51 +280,16 @@ impl PivAlgorithm {
     }
 
     const fn curve(self) -> Option<EcCurve> {
-        match self {
-            Self::Rsa1024 | Self::Rsa2048 | Self::Rsa3072 | Self::Rsa4096 => None,
-            Self::EccP256 => Some(EcCurve::P256),
-            Self::EccP384 => Some(EcCurve::P384),
-            Self::Ed25519
-            | Self::X25519
-            | Self::MlDsa44
-            | Self::MlDsa65
-            | Self::MlDsa87
-            | Self::MlKem512
-            | Self::MlKem768
-            | Self::MlKem1024
-            | Self::HybridMlKem768P256
-            | Self::HybridMlKem768X25519
-            | Self::CompositeMlDsa44P256
-            | Self::CompositeMlDsa65P384
-            | Self::CompositeMlDsa87P384
-            | Self::CompositeMlDsa44Ed25519
-            | Self::HybridMlKem1024P384 => None,
+        match self.key_kind() {
+            Some(KeyKind::Ec(curve)) => Some(curve),
+            _ => None,
         }
     }
 
     const fn rsa_bits(self) -> Option<usize> {
-        match self {
-            Self::Rsa1024 => Some(1_024),
-            Self::Rsa2048 => Some(2_048),
-            Self::Rsa3072 => Some(3_072),
-            Self::Rsa4096 => Some(4_096),
-            Self::EccP256
-            | Self::EccP384
-            | Self::Ed25519
-            | Self::X25519
-            | Self::MlDsa44
-            | Self::MlDsa65
-            | Self::MlDsa87
-            | Self::MlKem512
-            | Self::MlKem768
-            | Self::MlKem1024
-            | Self::HybridMlKem768P256
-            | Self::HybridMlKem768X25519
-            | Self::CompositeMlDsa44P256
-            | Self::CompositeMlDsa65P384
-            | Self::CompositeMlDsa87P384
-            | Self::CompositeMlDsa44Ed25519
-            | Self::HybridMlKem1024P384 => None,
+        match self.key_kind() {
+            Some(KeyKind::Rsa { modulus_bits }) => Some(modulus_bits),
+            _ => None,
         }
     }
 
@@ -401,36 +337,14 @@ impl PivAlgorithm {
     }
 
     const fn can_sign_attestations(self) -> bool {
-        matches!(
-            self,
-            Self::Rsa1024
-                | Self::Rsa2048
-                | Self::Rsa3072
-                | Self::Rsa4096
-                | Self::EccP256
-                | Self::EccP384
-                | Self::Ed25519
-                | Self::MlDsa44
-                | Self::MlDsa65
-                | Self::MlDsa87
-        )
+        self.key_kind().is_some()
     }
 
     const fn attestable_subject(self) -> bool {
         self.can_sign_attestations()
-            || matches!(
-                self,
-                Self::MlKem512
-                    | Self::MlKem768
-                    | Self::MlKem1024
-                    | Self::HybridMlKem768P256
-                    | Self::HybridMlKem768X25519
-                    | Self::HybridMlKem1024P384
-                    | Self::CompositeMlDsa44P256
-                    | Self::CompositeMlDsa65P384
-                    | Self::CompositeMlDsa87P384
-                    | Self::CompositeMlDsa44Ed25519
-            )
+            || self.ml_kem_parameter_set().is_some()
+            || self.hybrid_kem().is_some()
+            || self.composite_ml_dsa().is_some()
     }
 }
 
@@ -1078,95 +992,55 @@ impl PivApplet {
     }
 
     pub(crate) fn persistent_state(&self) -> Result<Vec<u8>, &'static str> {
-        let mut encoder = minicbor::Encoder::new(Vec::new());
-        encoder
-            .map(13)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(1)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(PERSISTENT_STATE_VERSION)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(2)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u32(self.serial)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(3)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .bytes(self.pin.value.as_slice())
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(4)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(self.pin.retries)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(5)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(self.pin.maximum_retries)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(6)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .bytes(self.puk.value.as_slice())
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(7)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(self.puk.retries)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(8)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(self.puk.maximum_retries)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(9)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(self.management_algorithm as u8)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(10)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .bytes(&self.management_key)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(11)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .array(
-                u64::try_from(self.objects.len()).map_err(|_| "too many PIV objects to persist")?,
-            )
-            .map_err(|_| "cannot encode persistent PIV state")?;
-        for (object_id, value) in &self.objects {
+        crate::cbor::encode_state(|encoder| {
             encoder
-                .array(2)
-                .map_err(|_| "cannot encode persistent PIV object")?
-                .u32(*object_id)
-                .map_err(|_| "cannot encode persistent PIV object")?
-                .bytes(value)
-                .map_err(|_| "cannot encode persistent PIV object")?;
-        }
-        encoder
-            .u8(12)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .array(u64::try_from(self.keys.len()).map_err(|_| "too many PIV keys to persist")?)
-            .map_err(|_| "cannot encode persistent PIV state")?;
-        for (slot, key) in &self.keys {
-            let private_key = serialized_private_key(&key.private_key)
-                .map_err(|_| "cannot serialize persistent PIV key")?;
-            encoder
-                .array(6)
-                .map_err(|_| "cannot encode persistent PIV key")?
-                .u8(*slot)
-                .map_err(|_| "cannot encode persistent PIV key")?
-                .u8(key.algorithm as u8)
-                .map_err(|_| "cannot encode persistent PIV key")?
-                .u8(key.pin_policy)
-                .map_err(|_| "cannot encode persistent PIV key")?
-                .u8(key.touch_policy)
-                .map_err(|_| "cannot encode persistent PIV key")?
-                .u8(key.origin)
-                .map_err(|_| "cannot encode persistent PIV key")?
-                .bytes(&private_key)
-                .map_err(|_| "cannot encode persistent PIV key")?;
-        }
-        encoder
-            .u8(13)
-            .map_err(|_| "cannot encode persistent PIV state")?
-            .u8(self.management_touch_policy)
-            .map_err(|_| "cannot encode persistent PIV state")?;
-        Ok(encoder.into_writer())
+                .map(13)?
+                .u8(1)?
+                .u8(PERSISTENT_STATE_VERSION)?
+                .u8(2)?
+                .u32(self.serial)?
+                .u8(3)?
+                .bytes(self.pin.value.as_slice())?
+                .u8(4)?
+                .u8(self.pin.retries)?
+                .u8(5)?
+                .u8(self.pin.maximum_retries)?
+                .u8(6)?
+                .bytes(self.puk.value.as_slice())?
+                .u8(7)?
+                .u8(self.puk.retries)?
+                .u8(8)?
+                .u8(self.puk.maximum_retries)?
+                .u8(9)?
+                .u8(self.management_algorithm as u8)?
+                .u8(10)?
+                .bytes(&self.management_key)?
+                .u8(11)?
+                .array(
+                    u64::try_from(self.objects.len())
+                        .map_err(|_| "too many PIV objects to persist")?,
+                )?;
+            for (object_id, value) in &self.objects {
+                encoder.array(2)?.u32(*object_id)?.bytes(value)?;
+            }
+            encoder.u8(12)?.array(
+                u64::try_from(self.keys.len()).map_err(|_| "too many PIV keys to persist")?,
+            )?;
+            for (slot, key) in &self.keys {
+                let private_key = serialized_private_key(&key.private_key)
+                    .map_err(|_| "cannot serialize persistent PIV key")?;
+                encoder
+                    .array(6)?
+                    .u8(*slot)?
+                    .u8(key.algorithm as u8)?
+                    .u8(key.pin_policy)?
+                    .u8(key.touch_policy)?
+                    .u8(key.origin)?
+                    .bytes(&private_key)?;
+            }
+            encoder.u8(13)?.u8(self.management_touch_policy)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn take_persistent_change(&mut self) -> bool {
@@ -1446,10 +1320,7 @@ impl PivApplet {
         if slot == SLOT_ATTESTATION && !algorithm.can_sign_attestations() {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         }
-        let Some(pin_policy) = optional_policy(&fields, 0xaa, default_pin_policy(slot)) else {
-            return ResponseApdu::status(STATUS_INCORRECT_DATA);
-        };
-        let Some(touch_policy) = optional_policy(&fields, 0xab, TOUCH_POLICY_NEVER) else {
+        let Some((pin_policy, touch_policy)) = key_policies(&fields, slot) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
         let Ok(private_key) = generate_private_key(algorithm) else {
@@ -1462,29 +1333,7 @@ impl PivApplet {
             origin: ORIGIN_GENERATED,
             private_key,
         };
-        let Ok(public) = key.public_template() else {
-            return ResponseApdu::status(STATUS_INTERNAL_ERROR);
-        };
-        let attestation_certificate = if slot == SLOT_ATTESTATION {
-            match self_signed_attestation_certificate(
-                self.serial,
-                self.firmware,
-                self.form_factor,
-                &key,
-            ) {
-                Ok(certificate) => Some(certificate_object(&certificate)),
-                Err(()) => return ResponseApdu::status(STATUS_INTERNAL_ERROR),
-            }
-        } else {
-            None
-        };
-        self.keys.insert(slot, key);
-        if let Some(certificate) = attestation_certificate {
-            self.objects
-                .insert(OBJECT_ATTESTATION_CERTIFICATE, certificate);
-        }
-        self.persistent_change = true;
-        ResponseApdu::success(encode_tlv(0x7f49, &public))
+        self.install_key(slot, key)
     }
 
     fn import_key(&mut self, command: &CommandApdu<'_>) -> ResponseApdu {
@@ -1503,14 +1352,10 @@ impl PivApplet {
         let Some(fields) = decode_tlvs(command.data) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
-        let Some(pin_policy) = optional_policy(&fields, 0xaa, default_pin_policy(command.p2))
-        else {
+        let Some((pin_policy, touch_policy)) = key_policies(&fields, command.p2) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
-        let Some(touch_policy) = optional_policy(&fields, 0xab, TOUCH_POLICY_NEVER) else {
-            return ResponseApdu::status(STATUS_INCORRECT_DATA);
-        };
-        let private_key = if algorithm.rsa_bits().is_some() {
+        let private_key = if let Some(modulus_bits) = algorithm.rsa_bits() {
             if fields.len() < 5
                 || fields.len() > 7
                 || fields
@@ -1532,7 +1377,7 @@ impl PivApplet {
             }
             SoftwareSigningKey::from_rsa_primes(components[0], components[1], &[1, 0, 1])
                 .and_then(|key| {
-                    if key.key_kind() == (KeyKind::Rsa { modulus_bits: algorithm.rsa_bits().unwrap() }) {
+                    if key.key_kind() == (KeyKind::Rsa { modulus_bits }) {
                         Ok(key)
                     } else {
                         Err(software_key_core::software_signing::SoftwareSigningError::InvalidPrivateKey)
@@ -1607,10 +1452,24 @@ impl PivApplet {
             origin: ORIGIN_IMPORTED,
             private_key,
         };
-        if key.public_template().is_err() {
-            return ResponseApdu::status(STATUS_INCORRECT_DATA);
-        }
-        let attestation_certificate = if command.p2 == SLOT_ATTESTATION {
+        self.install_key(command.p2, key)
+    }
+
+    fn install_key(&mut self, slot: u8, key: PivKey) -> ResponseApdu {
+        let generated = key.origin == ORIGIN_GENERATED;
+        let Ok(public) = key.public_template() else {
+            return ResponseApdu::status(if generated {
+                STATUS_INTERNAL_ERROR
+            } else {
+                STATUS_INCORRECT_DATA
+            });
+        };
+        let response = if generated {
+            encode_tlv(0x7f49, &public)
+        } else {
+            Vec::new()
+        };
+        let attestation_certificate = if slot == SLOT_ATTESTATION {
             match self_signed_attestation_certificate(
                 self.serial,
                 self.firmware,
@@ -1623,13 +1482,13 @@ impl PivApplet {
         } else {
             None
         };
-        self.keys.insert(command.p2, key);
+        self.keys.insert(slot, key);
         if let Some(certificate) = attestation_certificate {
             self.objects
                 .insert(OBJECT_ATTESTATION_CERTIFICATE, certificate);
         }
         self.persistent_change = true;
-        ResponseApdu::success(Vec::new())
+        ResponseApdu::success(response)
     }
 
     fn move_or_delete_key(&mut self, command: &CommandApdu<'_>) -> ResponseApdu {
@@ -2071,30 +1930,23 @@ impl PivApplet {
                         private_key.sign(input, context, randomization)
                     }
                     .map_err(|_| ())
-                } else if key.algorithm == PivAlgorithm::Ed25519 {
-                    let Some(algorithm) = key.algorithm.signing_algorithm() else {
-                        return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
-                    };
-                    private_key
-                        .sign_message(algorithm, input)
-                        .map(|signature| signature.into_bytes())
-                        .map_err(|_| ())
                 } else {
-                    let Some(algorithm) = key.algorithm.signing_algorithm() else {
-                        return ResponseApdu::status(STATUS_INCORRECT_DATA).into();
-                    };
-                    private_key
-                        .sign_prehash(algorithm, input)
-                        .map(|signature| signature.into_bytes())
-                        .map_err(|_| ())
+                    match key.algorithm.key_kind() {
+                        Some(KeyKind::Edwards(curve)) => {
+                            private_key.sign_message(curve.signature_scheme(), input)
+                        }
+                        Some(KeyKind::Ec(curve)) => {
+                            private_key.sign_prehash(curve.signature_scheme(), input)
+                        }
+                        _ => return ResponseApdu::status(STATUS_INCORRECT_DATA).into(),
+                    }
+                    .map(|signature| signature.into_bytes())
+                    .map_err(|_| ())
                 };
                 let Ok(signature) = signature else {
                     return ResponseApdu::status(STATUS_INTERNAL_ERROR).into();
                 };
-                if key.algorithm.rsa_bits().is_some()
-                    || key.algorithm == PivAlgorithm::Ed25519
-                    || key.algorithm.ml_dsa_parameter_set().is_some()
-                {
+                if key.algorithm.curve().is_none() {
                     signature
                 } else {
                     let Some(signature) = encode_ecdsa_der(&signature) else {
@@ -2348,6 +2200,13 @@ fn unique_byte_field(fields: &[(u32, &[u8])], tag: u32) -> Option<u8> {
     Some(*value)
 }
 
+fn key_policies(fields: &[(u32, &[u8])], slot: u8) -> Option<(u8, u8)> {
+    Some((
+        optional_policy(fields, 0xaa, default_pin_policy(slot))?,
+        optional_policy(fields, 0xab, TOUCH_POLICY_NEVER)?,
+    ))
+}
+
 fn optional_policy(fields: &[(u32, &[u8])], tag: u32, default: u8) -> Option<u8> {
     match fields.iter().filter(|(field, _)| *field == tag).count() {
         0 => Some(default),
@@ -2469,21 +2328,7 @@ fn decode_tlv(input: &[u8]) -> Option<(u32, &[u8], &[u8])> {
             }
         }
     }
-    let (&first_length, input) = input.split_first()?;
-    let (length, input) = match first_length {
-        value @ 0..=0x7f => (usize::from(value), input),
-        0x81 => {
-            let (&length, input) = input.split_first()?;
-            (usize::from(length), input)
-        }
-        0x82 => {
-            let (&high, input) = input.split_first()?;
-            let (&low, input) = input.split_first()?;
-            ((usize::from(high) << 8) | usize::from(low), input)
-        }
-        _ => return None,
-    };
-    let (value, remaining) = input.split_at_checked(length)?;
+    let (value, remaining) = crate::tlv::LengthEncoding::Ber.split_value(input)?;
     Some((tag, value, remaining))
 }
 
@@ -2497,26 +2342,18 @@ fn unique_field<'a>(fields: &[(u32, &'a [u8])], wanted: u32) -> Option<&'a [u8]>
 }
 
 fn encode_tlv(tag: u32, value: &[u8]) -> Vec<u8> {
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(value.len() + 6);
+    push_tlv(&mut output, tag, value);
+    output
+}
+
+fn push_tlv(output: &mut Vec<u8>, tag: u32, value: &[u8]) {
     match tag {
         0..=0xff => output.push(tag as u8),
         0x100..=0xffff => output.extend_from_slice(&(tag as u16).to_be_bytes()),
         _ => output.extend_from_slice(&tag.to_be_bytes()[1..]),
     }
-    match value.len() {
-        length @ 0..=0x7f => output.push(length as u8),
-        length @ 0x80..=0xff => output.extend_from_slice(&[0x81, length as u8]),
-        length => {
-            output.push(0x82);
-            output.extend_from_slice(&(length as u16).to_be_bytes());
-        }
-    }
-    output.extend_from_slice(value);
-    output
-}
-
-fn push_tlv(output: &mut Vec<u8>, tag: u32, value: &[u8]) {
-    output.extend_from_slice(&encode_tlv(tag, value));
+    crate::tlv::push_value(output, value);
 }
 
 #[cfg(test)]
@@ -2635,7 +2472,7 @@ mod tests {
 
     use super::*;
     use der::Encode;
-    use software_key_core::post_quantum::ml_kem_encapsulate;
+    use software_key_core::{post_quantum::ml_kem_encapsulate, software_signing::SignatureScheme};
 
     fn command(ins: u8, p1: u8, p2: u8, data: &[u8]) -> CommandApdu<'_> {
         CommandApdu {

@@ -21,7 +21,6 @@ worker-harness = ["dep:usb-gadget-harness", "usb-gadget-worker-io/simulated"]
 [dependencies]
 libc = "0.2.191"
 durable-state = { path = "../software-key-core/crates/durable-state" }
-software-key-core = { path = "../software-key-core" }
 virtual-yubikey-core = { path = "crates/virtual-yubikey-core" }
 
 [target.'cfg(unix)'.dependencies]
@@ -35,6 +34,7 @@ name = "virtual-yubikey-worker"
 path = "src/main.rs"
 
 [dev-dependencies]
+software-key-core = { path = "../software-key-core" }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
 signature = "3.0.0"
 toml = "0.9.12"

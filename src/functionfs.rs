@@ -1,57 +1,36 @@
 //! Unprivileged FunctionFS transport for the virtual YubiKey worker.
 
 use crate::STOP_REQUESTED;
-#[cfg(unix)]
 use crate::diagnostics::{self, Level};
-#[cfg(unix)]
 use crate::worker_protocol::{
     Channel, Kind, RUNTIME_DIRECTORY_ENV, Record, STATE_DIRECTORY_ENV, validate_initial_resources,
 };
-#[cfg(unix)]
 use durable_state::{MutationReceipt, PersistenceMode};
-#[cfg(unix)]
 use std::env;
-#[cfg(unix)]
 use std::io::{self, Read, Write};
-#[cfg(unix)]
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
-#[cfg(unix)]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-#[cfg(unix)]
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-#[cfg(unix)]
 use std::{
     thread,
     time::{Duration, Instant},
 };
-#[cfg(unix)]
 use usb_gadget_worker::{EndpointLifecycle, UsbBusEvent};
-#[cfg(unix)]
 use usb_gadget_worker_io::File;
-#[cfg(unix)]
-#[cfg(unix)]
 use virtual_yubikey_core::storage::{
     AppletPersistenceHandle, DevicePersistenceHandle, DeviceStorage, PersistentApplet,
 };
-#[cfg(unix)]
 use virtual_yubikey_core::{
     ApduExchange, DeviceProfile, FidoAuthenticator, FidoConfiguration, FidoProtocol,
     PresenceAuthorization,
 };
 
-#[cfg(unix)]
 const HID_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(100);
-#[cfg(unix)]
 const HID_PROCESSING_KEEPALIVE_DELAY: Duration = Duration::from_millis(100);
-#[cfg(unix)]
 const HID_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(5);
-#[cfg(unix)]
 const CCID_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(unix)]
 const FIDO_TOUCH_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(unix)]
 pub(crate) fn run_worker(
     serial: u32,
     display_kind: crate::cli::DisplayKind,
@@ -251,7 +230,6 @@ pub(crate) fn run_worker(
         .and(display_result)
 }
 
-#[cfg(unix)]
 struct InitialResources {
     display_bus: File,
     display_control: File,
@@ -259,7 +237,6 @@ struct InitialResources {
     reconnect_button: File,
 }
 
-#[cfg(unix)]
 impl InitialResources {
     fn parse(resources: Vec<(String, File)>) -> io::Result<Self> {
         let mut display_bus = None;
@@ -291,7 +268,6 @@ impl InitialResources {
     }
 }
 
-#[cfg(unix)]
 fn required_path(name: &str) -> io::Result<PathBuf> {
     let value = env::var_os(name).ok_or_else(|| {
         io::Error::new(
@@ -309,7 +285,6 @@ fn required_path(name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-#[cfg(unix)]
 struct Endpoints {
     fido_out: File,
     fido_in: File,
@@ -318,19 +293,16 @@ struct Endpoints {
     ccid_interrupt: File,
 }
 
-#[cfg(unix)]
 struct WorkerStorage {
     touch_socket: PathBuf,
 }
 
-#[cfg(unix)]
 #[derive(Clone)]
 struct CcidPersistenceHandle {
     state: Arc<Mutex<crate::ccid::Device>>,
     persistence: DevicePersistenceHandle,
 }
 
-#[cfg(unix)]
 struct EndpointServices<'a> {
     serial: u32,
     storage: &'a WorkerStorage,
@@ -340,7 +312,6 @@ struct EndpointServices<'a> {
     lifecycle: Arc<EndpointLifecycle>,
 }
 
-#[cfg(unix)]
 struct HidRuntime {
     serial: u32,
     persistence: DevicePersistenceHandle,
@@ -350,7 +321,6 @@ struct HidRuntime {
     lifecycle: Arc<EndpointLifecycle>,
 }
 
-#[cfg(unix)]
 struct CcidRuntime {
     fido: AppletPersistenceHandle<FidoAuthenticator>,
     fido_operations: Arc<FidoOperationCoordinator>,
@@ -360,13 +330,11 @@ struct CcidRuntime {
     lifecycle: Arc<EndpointLifecycle>,
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct FidoOperationCoordinator {
     active: Mutex<()>,
 }
 
-#[cfg(unix)]
 impl FidoOperationCoordinator {
     fn try_begin(&self) -> io::Result<Option<MutexGuard<'_, ()>>> {
         match self.active.try_lock() {
@@ -377,13 +345,11 @@ impl FidoOperationCoordinator {
     }
 }
 
-#[cfg(unix)]
 struct EndpointRuntime {
     notifications: Option<SyncSender<()>>,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
-#[cfg(unix)]
 impl EndpointRuntime {
     fn notifications(&self) -> &SyncSender<()> {
         self.notifications.as_ref().unwrap()
@@ -400,7 +366,6 @@ impl EndpointRuntime {
     }
 }
 
-#[cfg(unix)]
 impl Endpoints {
     fn from_record(record: Record) -> io::Result<Self> {
         let count = record
@@ -600,18 +565,15 @@ impl Endpoints {
     }
 }
 
-#[cfg(unix)]
 fn required_endpoint(file: Option<File>, name: &str) -> io::Result<File> {
     file.ok_or_else(|| data_error(format!("missing {name} endpoint")))
 }
 
-#[cfg(unix)]
 enum ControlOutcome {
     Quiesce { request_id: u32, ejected: bool },
     Exit,
 }
 
-#[cfg(unix)]
 fn serve_control(
     control: &Channel<'static>,
     generation: u32,
@@ -763,7 +725,6 @@ fn serve_control(
     }
 }
 
-#[cfg(unix)]
 fn wait_for_reinsert(
     control: &Channel<'static>,
     generation: u32,
@@ -825,7 +786,6 @@ fn wait_for_reinsert(
     }
 }
 
-#[cfg(unix)]
 fn respond_to_control_request(request: &[u8]) -> io::Result<Vec<u8>> {
     let setup: &[u8; 8] = request
         .get(..8)
@@ -893,7 +853,6 @@ fn respond_to_control_request(request: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-#[cfg(unix)]
 fn serve_ccid(
     mut output: File,
     replies_out: SyncSender<Vec<u8>>,
@@ -1004,7 +963,6 @@ fn serve_ccid(
     Ok(())
 }
 
-#[cfg(unix)]
 fn serve_hid(
     output: File,
     mut input: File,
@@ -1227,13 +1185,11 @@ fn serve_hid(
     result.and(reader_result)
 }
 
-#[cfg(unix)]
 struct HidReader {
     receiver: Receiver<io::Result<Vec<u8>>>,
     thread: thread::JoinHandle<()>,
 }
 
-#[cfg(unix)]
 impl HidReader {
     fn start(mut output: File, lifecycle: Arc<EndpointLifecycle>) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -1279,14 +1235,12 @@ impl HidReader {
     }
 }
 
-#[cfg(unix)]
 fn requires_ctap_flush(request: &[u8]) -> bool {
     // Persist counters, PIN state, reset and configuration before either
     // transport acknowledges the change, even in batched mode.
     matches!(request.first(), Some(0x02 | 0x06 | 0x07 | 0x08 | 0x0d))
 }
 
-#[cfg(unix)]
 fn exchange_persistent_fido_with_keepalives(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
     input: &mut File,
@@ -1320,7 +1274,6 @@ fn exchange_persistent_fido_with_keepalives(
     Ok((response, mutation))
 }
 
-#[cfg(unix)]
 fn exchange_shared_fido(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
     operations: &FidoOperationCoordinator,
@@ -1374,7 +1327,6 @@ fn exchange_shared_fido(
     result
 }
 
-#[cfg(unix)]
 fn exchange_shared_fido_inner(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
     operations: &FidoOperationCoordinator,
@@ -1481,7 +1433,6 @@ fn exchange_shared_fido_inner(
     Ok((response, mutation))
 }
 
-#[cfg(unix)]
 fn exchange_fido_with_keepalives(
     input: &mut File,
     reports: &Receiver<io::Result<Vec<u8>>>,
@@ -1545,41 +1496,17 @@ fn exchange_fido_with_keepalives(
             }
         }
 
-        if let Some(report) = try_receive_hid_report(reports)? {
-            match report.len() {
-                crate::ctaphid::REPORT_SIZE => {
-                    let report: &[u8; crate::ctaphid::REPORT_SIZE] =
-                        report.as_slice().try_into().unwrap();
-                    if crate::ctaphid::is_cancel(report, channel) {
-                        diagnostics::log(
-                            Level::Info,
-                            "ctaphid",
-                            "processing_cancelled",
-                            format_args!(
-                                "channel={channel:08x} elapsed_ms={}",
-                                started.elapsed().as_millis()
-                            ),
-                        );
-                        return Ok(vec![0x2d]);
-                    }
-                    diagnostics::log(
-                        Level::Debug,
-                        "ctaphid",
-                        "report_ignored_while_processing",
-                        format_args!(
-                            "channel={:08x} command={:02x}",
-                            u32::from_be_bytes(report[0..4].try_into().unwrap()),
-                            report[4]
-                        ),
-                    );
-                }
-                length => diagnostics::log(
-                    Level::Info,
-                    "ctaphid",
-                    "report_rejected",
-                    format_args!("reason=invalid_length length={length}"),
+        if poll_hid_cancel(reports, channel, "report_ignored_while_processing")? {
+            diagnostics::log(
+                Level::Info,
+                "ctaphid",
+                "processing_cancelled",
+                format_args!(
+                    "channel={channel:08x} elapsed_ms={}",
+                    started.elapsed().as_millis()
                 ),
-            }
+            );
+            return Ok(vec![0x2d]);
         }
 
         if keepalives.tick_due() {
@@ -1601,7 +1528,6 @@ fn exchange_fido_with_keepalives(
     }
 }
 
-#[cfg(unix)]
 fn wait_for_touch(
     input: &mut File,
     reports: &Receiver<io::Result<Vec<u8>>>,
@@ -1614,38 +1540,14 @@ fn wait_for_touch(
         if STOP_REQUESTED.load(Ordering::Relaxed) {
             return Ok(crate::presence::WaitControl::Cancel);
         }
-        if let Some(report) = try_receive_hid_report(reports)? {
-            match report.len() {
-                crate::ctaphid::REPORT_SIZE => {
-                    let report: &[u8; crate::ctaphid::REPORT_SIZE] =
-                        report.as_slice().try_into().unwrap();
-                    if crate::ctaphid::is_cancel(report, channel) {
-                        diagnostics::log(
-                            Level::Info,
-                            "fido",
-                            "user_presence_cancelled",
-                            format_args!("channel={channel:08x}"),
-                        );
-                        return Ok(crate::presence::WaitControl::Cancel);
-                    }
-                    diagnostics::log(
-                        Level::Debug,
-                        "ctaphid",
-                        "report_ignored_while_waiting",
-                        format_args!(
-                            "channel={:08x} command={:02x}",
-                            u32::from_be_bytes(report[0..4].try_into().unwrap()),
-                            report[4]
-                        ),
-                    );
-                }
-                length => diagnostics::log(
-                    Level::Info,
-                    "ctaphid",
-                    "report_rejected",
-                    format_args!("reason=invalid_length length={length}"),
-                ),
-            }
+        if poll_hid_cancel(reports, channel, "report_ignored_while_waiting")? {
+            diagnostics::log(
+                Level::Info,
+                "fido",
+                "user_presence_cancelled",
+                format_args!("channel={channel:08x}"),
+            );
+            return Ok(crate::presence::WaitControl::Cancel);
         }
 
         if keepalives.tick_due() {
@@ -1661,18 +1563,44 @@ fn wait_for_touch(
     })
 }
 
-#[cfg(unix)]
-fn try_receive_hid_report(reports: &Receiver<io::Result<Vec<u8>>>) -> io::Result<Option<Vec<u8>>> {
-    match reports.try_recv() {
-        Ok(Ok(report)) => Ok(Some(report)),
-        Ok(Err(error)) => Err(error),
-        Err(TryRecvError::Empty) => Ok(None),
-        Err(TryRecvError::Disconnected) if STOP_REQUESTED.load(Ordering::Relaxed) => Ok(None),
-        Err(TryRecvError::Disconnected) => Err(io::Error::other("FIDO OUT reader stopped")),
+fn poll_hid_cancel(
+    reports: &Receiver<io::Result<Vec<u8>>>,
+    channel: u32,
+    ignored_event: &'static str,
+) -> io::Result<bool> {
+    let bytes = match reports.try_recv() {
+        Ok(result) => result?,
+        Err(TryRecvError::Empty) => return Ok(false),
+        Err(TryRecvError::Disconnected) if STOP_REQUESTED.load(Ordering::Relaxed) => {
+            return Ok(false);
+        }
+        Err(TryRecvError::Disconnected) => return Err(io::Error::other("FIDO OUT reader stopped")),
+    };
+    let Ok(report) = bytes.as_slice().try_into() else {
+        diagnostics::log(
+            Level::Info,
+            "ctaphid",
+            "report_rejected",
+            format_args!("reason=invalid_length length={}", bytes.len()),
+        );
+        return Ok(false);
+    };
+    if crate::ctaphid::is_cancel(report, channel) {
+        return Ok(true);
     }
+    diagnostics::log(
+        Level::Debug,
+        "ctaphid",
+        ignored_event,
+        format_args!(
+            "channel={:08x} command={:02x}",
+            u32::from_be_bytes(report[0..4].try_into().unwrap()),
+            report[4]
+        ),
+    );
+    Ok(false)
 }
 
-#[cfg(unix)]
 fn ctap_command_name(command: u8) -> &'static str {
     match command {
         0x01 => "make_credential",
@@ -1690,7 +1618,6 @@ fn ctap_command_name(command: u8) -> &'static str {
     }
 }
 
-#[cfg(unix)]
 fn ctap_status_name(status: u8) -> &'static str {
     match status {
         0x00 => "ok",
@@ -1716,14 +1643,12 @@ fn ctap_status_name(status: u8) -> &'static str {
     }
 }
 
-#[cfg(unix)]
 fn queue_ccid_reply(sender: &SyncSender<Vec<u8>>, reply: Vec<u8>) -> io::Result<()> {
     sender
         .send(reply)
         .map_err(|_| io::Error::other("CCID response writer stopped"))
 }
 
-#[cfg(unix)]
 fn serve_ccid_replies(mut input: impl Write, replies: Receiver<Vec<u8>>) -> io::Result<()> {
     while let Ok(reply) = replies.recv() {
         write_ccid_transfer(&mut input, &reply)?;
@@ -1731,7 +1656,6 @@ fn serve_ccid_replies(mut input: impl Write, replies: Receiver<Vec<u8>>) -> io::
     Ok(())
 }
 
-#[cfg(unix)]
 fn write_ccid_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     write_transfer(file, bytes)?;
     // CCID 1.1 section 3.1 requires a ZLP after every bulk-IN message
@@ -1746,7 +1670,6 @@ fn write_ccid_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn write_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     loop {
         match file.write(bytes) {
@@ -1767,24 +1690,37 @@ fn write_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
 fn endpoint_is_unavailable(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(11 | 19 | 32 | 108))
 }
 
-#[cfg(unix)]
 fn invalid<T>(message: impl Into<String>) -> io::Result<T> {
     Err(data_error(message))
 }
 
-#[cfg(unix)]
 fn data_error(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_cancel_for_the_active_hid_channel_interrupts_work() {
+        let (sender, reports) = mpsc::channel();
+        let mut cancel = vec![0; crate::ctaphid::REPORT_SIZE];
+        cancel[3] = 1;
+        cancel[4] = 0x91;
+        let poll = |channel| poll_hid_cancel(&reports, channel, "ignored").unwrap();
+        assert!(!poll(1));
+        sender.send(Ok(cancel[..7].to_vec())).unwrap();
+        assert!(!poll(1));
+        sender.send(Ok(cancel.clone())).unwrap();
+        assert!(!poll(2));
+        sender.send(Ok(cancel)).unwrap();
+        assert!(poll(1));
+    }
 
     #[test]
     fn a_pending_zlp_does_not_prevent_queuing_the_next_command_response() {

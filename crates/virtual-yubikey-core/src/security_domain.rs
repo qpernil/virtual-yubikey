@@ -122,41 +122,40 @@ impl SecurityDomain {
     }
 
     pub(crate) fn persistent_state(&self) -> Result<Vec<u8>, &'static str> {
-        let mut encoded = Vec::new();
-        let mut e = minicbor::Encoder::new(&mut encoded);
-        e.map(3)
-            .and_then(|e| e.u8(1))
-            .and_then(|e| e.u8(3))
-            .and_then(|e| e.u8(2))
-            .and_then(|e| e.u32(self.serial))
-            .and_then(|e| e.u8(3))
-            .and_then(|e| e.array(self.keys.len() as u64))
-            .map_err(|_| "encode SD state")?;
-        for (&(kid, kvn), entry) in &self.keys {
-            let (kind, material) = match &entry.material {
-                Material::Private(key) => (0xb1, key.serialized().map_err(|_| "serialize SD key")?),
-                Material::Public(point) => (0xb0, Zeroizing::new(point.clone())),
-                Material::Scp03(keys) => (0x88, keys.clone()),
-            };
-            e.array(8)
-                .and_then(|e| e.u8(kid))
-                .and_then(|e| e.u8(kvn))
-                .and_then(|e| e.u8(kind))
-                .and_then(|e| e.bytes(&material))
-                .and_then(|e| e.array(entry.certificates.len() as u64))
-                .map_err(|_| "encode SD entry")?;
-            for cert in &entry.certificates {
-                e.bytes(cert).map_err(|_| "encode SD certificate")?;
+        crate::cbor::encode_state(|e| {
+            e.map(3)?
+                .u8(1)?
+                .u8(3)?
+                .u8(2)?
+                .u32(self.serial)?
+                .u8(3)?
+                .array(self.keys.len() as u64)?;
+            for (&(kid, kvn), entry) in &self.keys {
+                let (kind, material) = match &entry.material {
+                    Material::Private(key) => {
+                        (0xb1, key.serialized().map_err(|_| "serialize SD key")?)
+                    }
+                    Material::Public(point) => (0xb0, Zeroizing::new(point.clone())),
+                    Material::Scp03(keys) => (0x88, keys.clone()),
+                };
+                e.array(8)?
+                    .u8(kid)?
+                    .u8(kvn)?
+                    .u8(kind)?
+                    .bytes(&material)?
+                    .array(entry.certificates.len() as u64)?;
+                for cert in &entry.certificates {
+                    e.bytes(cert)?;
+                }
+                e.bytes(&entry.issuer)?
+                    .array(entry.allowlist.len() as u64)?;
+                for serial in &entry.allowlist {
+                    e.bytes(serial)?;
+                }
+                e.u8(entry.attempts)?;
             }
-            e.bytes(&entry.issuer)
-                .and_then(|e| e.array(entry.allowlist.len() as u64))
-                .map_err(|_| "encode SD policy")?;
-            for serial in &entry.allowlist {
-                e.bytes(serial).map_err(|_| "encode SD serial")?;
-            }
-            e.u8(entry.attempts).map_err(|_| "encode SD attempts")?;
-        }
-        Ok(encoded)
+            Ok(())
+        })
     }
 
     pub(crate) fn from_persistent_state(
@@ -988,32 +987,9 @@ fn take_tlv<'a>(data: &mut &'a [u8], expected: u16) -> StatusResult<&'a [u8]> {
     if tag != expected {
         return Err(0x6a80);
     }
-    let (&length, remaining) = rest.split_first().ok_or(0x6a80_u16)?;
-    rest = remaining;
-    let length = match length {
-        0..=127 => length as usize,
-        0x81 => {
-            let (&length, remaining) = rest.split_first().ok_or(0x6a80_u16)?;
-            if length < 128 {
-                return Err(0x6a80);
-            }
-            rest = remaining;
-            length as usize
-        }
-        0x82 if rest.len() >= 2 => {
-            let length = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-            if length < 256 {
-                return Err(0x6a80);
-            }
-            rest = &rest[2..];
-            length
-        }
-        _ => return Err(0x6a80),
-    };
-    if rest.len() < length {
-        return Err(0x6a80);
-    }
-    let (value, remaining) = rest.split_at(length);
+    let (value, remaining) = crate::tlv::LengthEncoding::Minimal
+        .split_value(rest)
+        .ok_or(0x6a80_u16)?;
     *data = remaining;
     Ok(value)
 }
@@ -1156,15 +1132,7 @@ fn certificate_chain(
 
 fn push_tlv(output: &mut Vec<u8>, tag: &[u8], value: &[u8]) {
     output.extend_from_slice(tag);
-    if value.len() < 0x80 {
-        output.push(value.len() as u8);
-    } else if value.len() <= u8::MAX as usize {
-        output.extend([0x81, value.len() as u8]);
-    } else {
-        output.push(0x82);
-        output.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    }
-    output.extend_from_slice(value);
+    crate::tlv::push_value(output, value);
 }
 
 #[cfg(test)]

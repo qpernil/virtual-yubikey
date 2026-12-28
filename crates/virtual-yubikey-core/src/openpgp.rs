@@ -909,16 +909,7 @@ fn tlv(tag: u16, value: &[u8]) -> Vec<u8> {
     } else {
         vec![tag as u8]
     };
-    let length = value.len();
-    if length < 128 {
-        data.push(length as u8);
-    } else if length <= 255 {
-        data.extend([0x81, length as u8]);
-    } else {
-        data.push(0x82);
-        data.extend((length as u16).to_be_bytes());
-    }
-    data.extend(value);
+    crate::tlv::push_value(&mut data, value);
     data
 }
 fn header(data: &mut &[u8]) -> Result<(u16, usize)> {
@@ -934,23 +925,10 @@ fn header(data: &mut &[u8]) -> Result<(u16, usize)> {
     } else {
         u16::from(first)
     };
-    let first = *data.first().ok_or(0x6a80u16)?;
-    *data = &data[1..];
-    let len = match first {
-        0..=127 => usize::from(first),
-        0x81 => {
-            let len = *data.first().ok_or(0x6a80u16)?;
-            *data = &data[1..];
-            usize::from(len)
-        }
-        0x82 => {
-            let bytes = data.get(..2).ok_or(0x6a80u16)?;
-            let len = usize::from(u16::from_be_bytes(bytes.try_into().unwrap()));
-            *data = &data[2..];
-            len
-        }
-        _ => return Err(0x6a80),
-    };
+    let (len, rest) = crate::tlv::LengthEncoding::Ber
+        .read(data)
+        .ok_or(0x6a80u16)?;
+    *data = rest;
     Ok((tag, len))
 }
 fn parse_tlvs(mut data: &[u8]) -> Result<Vec<(u16, &[u8])>> {
@@ -965,45 +943,38 @@ fn parse_tlvs(mut data: &[u8]) -> Result<Vec<(u16, &[u8])>> {
 }
 impl OpenPgp {
     pub(crate) fn persistent_state(&self) -> std::result::Result<Vec<u8>, &'static str> {
-        let mut out = vec![];
-        let mut e = minicbor::Encoder::new(&mut out);
-        let result =
-            (|| -> std::result::Result<(), minicbor::encode::Error<std::convert::Infallible>> {
-                e.array(10)?.u8(1)?.u32(self.serial)?;
-                encode_password(&mut e, &self.user)?;
-                encode_password(&mut e, &self.admin)?;
-                if let Some(p) = &self.reset_code {
-                    encode_password(&mut e, p)?;
+        crate::cbor::encode_state(|e| {
+            e.array(10)?.u8(1)?.u32(self.serial)?;
+            encode_password(e, &self.user)?;
+            encode_password(e, &self.admin)?;
+            if let Some(p) = &self.reset_code {
+                encode_password(e, p)?;
+            } else {
+                e.null()?;
+            }
+            e.bool(self.multiple_signatures)?
+                .bool(self.terminated)?
+                .u32(self.counter)?
+                .array(3)?;
+            for slot in &self.slots {
+                e.array(5)?
+                    .bytes(&slot.attributes)?
+                    .u8(slot.status)?
+                    .bytes(&slot.certificate)?
+                    .u8(slot.uif)?;
+                if let Some(key) = &slot.key {
+                    let bytes = key.serialized().map_err(|_| "encode OpenPGP state")?;
+                    e.bytes(&bytes)?;
                 } else {
-                    e.null()?;
+                    e.bytes(&[])?;
                 }
-                e.bool(self.multiple_signatures)?
-                    .bool(self.terminated)?
-                    .u32(self.counter)?
-                    .array(3)?;
-                for slot in &self.slots {
-                    e.array(5)?
-                        .bytes(&slot.attributes)?
-                        .u8(slot.status)?
-                        .bytes(&slot.certificate)?
-                        .u8(slot.uif)?;
-                    if let Some(key) = &slot.key {
-                        let bytes = key.serialized().map_err(|_| {
-                            minicbor::encode::Error::message("serialize OpenPGP key")
-                        })?;
-                        e.bytes(&bytes)?;
-                    } else {
-                        e.bytes(&[])?;
-                    }
-                }
-                e.map(self.objects.len() as u64)?;
-                for (tag, data) in &self.objects {
-                    e.u16(*tag)?.bytes(data)?;
-                }
-                Ok(())
-            })();
-        result.map_err(|_| "encode OpenPGP state")?;
-        Ok(out)
+            }
+            e.map(self.objects.len() as u64)?;
+            for (tag, data) in &self.objects {
+                e.u16(*tag)?.bytes(data)?;
+            }
+            Ok(())
+        })
     }
     pub(crate) fn from_persistent_state(
         serial: u32,
@@ -1088,9 +1059,9 @@ impl OpenPgp {
     }
 }
 fn encode_password(
-    e: &mut minicbor::Encoder<&mut Vec<u8>>,
+    e: &mut minicbor::Encoder<Vec<u8>>,
     p: &Password,
-) -> std::result::Result<(), minicbor::encode::Error<std::convert::Infallible>> {
+) -> std::result::Result<(), crate::cbor::EncodeError> {
     e.array(5)?
         .bytes(&p.salt)?
         .bytes(&p.digest)?

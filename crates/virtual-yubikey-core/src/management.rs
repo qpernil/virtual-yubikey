@@ -200,19 +200,19 @@ impl Management {
     }
     pub fn persistent_state(&self) -> Result<Vec<u8>, &'static str> {
         let state = self.lock().map_err(|_| "Management state lock poisoned")?;
-        let mut encoded = Vec::new();
-        minicbor::Encoder::new(&mut encoded)
-            .map(4)
-            .and_then(|e| e.u8(1))
-            .and_then(|e| e.u8(1))
-            .and_then(|e| e.u8(2))
-            .and_then(|e| e.u32(self.profile.serial))
-            .and_then(|e| e.u8(3))
-            .and_then(|e| e.u16(state.enabled))
-            .and_then(|e| e.u8(4))
-            .and_then(|e| e.bytes(state.lock_verifier.as_ref().map_or(&[], |v| v.as_slice())))
-            .map_err(|_| "cannot encode Management state")?;
-        Ok(encoded)
+        crate::cbor::encode_state(|encoder| {
+            encoder
+                .map(4)?
+                .u8(1)?
+                .u8(1)?
+                .u8(2)?
+                .u32(self.profile.serial)?
+                .u8(3)?
+                .u16(state.enabled)?
+                .u8(4)?
+                .bytes(state.lock_verifier.as_ref().map_or(&[], |v| v.as_slice()))?;
+            Ok(())
+        })
     }
     pub fn from_persistent_state(
         profile: DeviceProfile,

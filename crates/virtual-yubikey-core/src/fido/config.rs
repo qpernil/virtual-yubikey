@@ -31,19 +31,16 @@ impl Default for Policy {
 }
 
 impl Policy {
-    pub(super) fn encode(&self, encoder: &mut Encoder<&mut Vec<u8>>) -> Result<(), &'static str> {
-        let error = "cannot encode FIDO policy";
+    pub(super) fn encode(
+        &self,
+        encoder: &mut Encoder<Vec<u8>>,
+    ) -> Result<(), crate::cbor::StateError> {
         encoder
-            .array(5)
-            .map_err(|_| error)?
-            .bool(self.always_uv)
-            .map_err(|_| error)?
-            .u8(self.min_pin)
-            .map_err(|_| error)?
-            .bool(self.force_change)
-            .map_err(|_| error)?
-            .encode(&self.min_pin_rps)
-            .map_err(|_| error)?;
+            .array(5)?
+            .bool(self.always_uv)?
+            .u8(self.min_pin)?
+            .bool(self.force_change)?
+            .encode(&self.min_pin_rps)?;
         encode_identity(encoder, self.enterprise.as_ref())
     }
 

@@ -15,6 +15,7 @@ mod ctaphid;
 mod diagnostics;
 #[cfg(any(unix, test))]
 mod display;
+#[cfg(unix)]
 mod functionfs;
 #[cfg(any(unix, test))]
 mod keepalive;

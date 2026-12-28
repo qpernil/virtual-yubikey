@@ -377,41 +377,36 @@ impl OathApplet {
             .ok_or(NOT_FOUND)
     }
     pub(crate) fn persistent_state(&self) -> Result<Vec<u8>, &'static str> {
-        self.encode_persistent()
-            .map_err(|_| "cannot encode OATH state")
-    }
-    fn encode_persistent(
-        &self,
-    ) -> Result<Vec<u8>, minicbor::encode::Error<core::convert::Infallible>> {
-        let mut encoder = minicbor::Encoder::new(Vec::new());
-        encoder
-            .array(5)?
-            .u8(1)?
-            .u32(self.serial)?
-            .bytes(&self.salt)?;
-        if let Some(key) = &self.access_key {
-            encoder.bytes(key)?;
-        } else {
-            encoder.null()?;
-        }
-        encoder.array(self.credentials.len() as u64)?;
-        for credential in &self.credentials {
+        crate::cbor::encode_state(|encoder| {
             encoder
-                .array(8)?
-                .bytes(&credential.name)?
-                .u8(credential.kind)?
-                .u8(credential.digits)?
-                .bytes(&credential.secret)?
-                .u8(credential.properties)?
-                .u64(credential.counter)?;
-            if let Some(last) = credential.last_challenge {
-                encoder.u64(last)?;
+                .array(5)?
+                .u8(1)?
+                .u32(self.serial)?
+                .bytes(&self.salt)?;
+            if let Some(key) = &self.access_key {
+                encoder.bytes(key)?;
             } else {
                 encoder.null()?;
             }
-            encoder.u8(1)?; // credential format version
-        }
-        Ok(encoder.into_writer())
+            encoder.array(self.credentials.len() as u64)?;
+            for credential in &self.credentials {
+                encoder
+                    .array(8)?
+                    .bytes(&credential.name)?
+                    .u8(credential.kind)?
+                    .u8(credential.digits)?
+                    .bytes(&credential.secret)?
+                    .u8(credential.properties)?
+                    .u64(credential.counter)?;
+                if let Some(last) = credential.last_challenge {
+                    encoder.u64(last)?;
+                } else {
+                    encoder.null()?;
+                }
+                encoder.u8(1)?; // credential format version
+            }
+            Ok(())
+        })
     }
     pub(crate) fn from_persistent_state(
         serial: u32,

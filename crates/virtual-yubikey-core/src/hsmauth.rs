@@ -758,49 +758,32 @@ impl HsmAuthApplet {
     }
 
     pub(crate) fn persistent_state(&self) -> Result<Vec<u8>, &'static str> {
-        let mut encoder = minicbor::Encoder::new(Vec::new());
-        encoder
-            .map(5)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(1)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(1)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(2)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u32(self.serial)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(3)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .bytes(self.management_key.as_slice())
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(4)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(self.management_retries)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .u8(5)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?
-            .array(self.credentials.len() as u64)
-            .map_err(|_| "cannot encode persistent YubiHSM Auth state")?;
-        for credential in &self.credentials {
-            let secret = credential.secret.serialized()?;
+        crate::cbor::encode_state(|encoder| {
             encoder
-                .array(6)
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?
-                .str(&credential.label)
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?
-                .u8(credential.secret.algorithm() as u8)
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?
-                .bytes(&secret)
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?
-                .bytes(credential.password.as_slice())
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?
-                .bool(credential.touch_required)
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?
-                .u8(credential.retries)
-                .map_err(|_| "cannot encode persistent YubiHSM Auth credential")?;
-        }
-        Ok(encoder.into_writer())
+                .map(5)?
+                .u8(1)?
+                .u8(1)?
+                .u8(2)?
+                .u32(self.serial)?
+                .u8(3)?
+                .bytes(self.management_key.as_slice())?
+                .u8(4)?
+                .u8(self.management_retries)?
+                .u8(5)?
+                .array(self.credentials.len() as u64)?;
+            for credential in &self.credentials {
+                let secret = credential.secret.serialized()?;
+                encoder
+                    .array(6)?
+                    .str(&credential.label)?
+                    .u8(credential.secret.algorithm() as u8)?
+                    .bytes(&secret)?
+                    .bytes(credential.password.as_slice())?
+                    .bool(credential.touch_required)?
+                    .u8(credential.retries)?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn from_persistent_state(
@@ -990,18 +973,12 @@ fn tags_equal(tlvs: &[Tlv<'_>], expected: &[u8]) -> bool {
 }
 
 fn encode_tlv(tag: u8, value: &[u8]) -> Result<Vec<u8>, ()> {
+    if value.len() > u16::MAX as usize {
+        return Err(());
+    }
     let mut encoded = Vec::with_capacity(value.len() + 4);
     encoded.push(tag);
-    match value.len() {
-        0..=0x7f => encoded.push(value.len() as u8),
-        0x80..=0xff => encoded.extend([0x81, value.len() as u8]),
-        0x100..=0xffff => {
-            encoded.push(0x82);
-            encoded.extend_from_slice(&(value.len() as u16).to_be_bytes());
-        }
-        _ => return Err(()),
-    }
-    encoded.extend_from_slice(value);
+    crate::tlv::push_value(&mut encoded, value);
     Ok(encoded)
 }
 
@@ -1012,32 +989,14 @@ struct Tlv<'a> {
 
 fn parse_tlvs(mut encoded: &[u8]) -> Result<Vec<Tlv<'_>>, ()> {
     let mut tlvs = Vec::new();
-    while !encoded.is_empty() {
-        let tag = *encoded.first().ok_or(())?;
-        encoded = &encoded[1..];
-        let (length, length_length) = parse_length(encoded)?;
-        encoded = &encoded[length_length..];
-        let value = encoded.get(..length).ok_or(())?;
+    while let Some((&tag, rest)) = encoded.split_first() {
+        let (value, remaining) = crate::tlv::LengthEncoding::Minimal
+            .split_value(rest)
+            .ok_or(())?;
         tlvs.push(Tlv { tag, value });
-        encoded = &encoded[length..];
+        encoded = remaining;
     }
     Ok(tlvs)
-}
-
-fn parse_length(encoded: &[u8]) -> Result<(usize, usize), ()> {
-    match *encoded.first().ok_or(())? {
-        length @ 0..=0x7f => Ok((length as usize, 1)),
-        0x81 => {
-            let length = *encoded.get(1).ok_or(())? as usize;
-            (length >= 0x80).then_some((length, 2)).ok_or(())
-        }
-        0x82 => {
-            let value = encoded.get(1..3).ok_or(())?;
-            let length = u16::from_be_bytes([value[0], value[1]]) as usize;
-            (length > 0xff).then_some((length, 3)).ok_or(())
-        }
-        _ => Err(()),
-    }
 }
 
 #[cfg(test)]
