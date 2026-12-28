@@ -121,26 +121,16 @@ pub(crate) fn select_response() -> Vec<u8> {
     PIV_SELECT_RESPONSE.to_vec()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum ManagementAlgorithm {
-    TripleDes = 0x03,
-    Aes128 = 0x08,
-    Aes192 = 0x0a,
-    Aes256 = 0x0c,
+wire_enum! {
+    enum ManagementAlgorithm {
+        TripleDes = 0x03,
+        Aes128 = 0x08,
+        Aes192 = 0x0a,
+        Aes256 = 0x0c,
+    }
 }
 
 impl ManagementAlgorithm {
-    fn from_id(id: u8) -> Option<Self> {
-        match id {
-            0x03 => Some(Self::TripleDes),
-            0x08 => Some(Self::Aes128),
-            0x0a => Some(Self::Aes192),
-            0x0c => Some(Self::Aes256),
-            _ => None,
-        }
-    }
-
     const fn key_length(self) -> usize {
         match self {
             Self::TripleDes | Self::Aes192 => 24,
@@ -164,60 +154,33 @@ impl ManagementAlgorithm {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum PivAlgorithm {
-    Rsa3072 = 0x05,
-    Rsa1024 = 0x06,
-    Rsa2048 = 0x07,
-    EccP256 = 0x11,
-    EccP384 = 0x14,
-    Rsa4096 = 0x16,
-    Ed25519 = 0xe0,
-    X25519 = 0xe1,
-    MlDsa44 = 0xe2,
-    MlDsa65 = 0xe3,
-    MlDsa87 = 0xe4,
-    MlKem512 = 0xe5,
-    MlKem768 = 0xe6,
-    MlKem1024 = 0xe7,
-    HybridMlKem768P256 = 0xe8,
-    HybridMlKem768X25519 = 0xe9,
-    HybridMlKem1024P384 = 0xea,
-    CompositeMlDsa44P256 = 0xeb,
-    CompositeMlDsa65P384 = 0xec,
-    CompositeMlDsa87P384 = 0xed,
-    CompositeMlDsa44Ed25519 = 0xee,
+wire_enum! {
+    enum PivAlgorithm {
+        Rsa3072 = 0x05,
+        Rsa1024 = 0x06,
+        Rsa2048 = 0x07,
+        EccP256 = 0x11,
+        EccP384 = 0x14,
+        Rsa4096 = 0x16,
+        Ed25519 = 0xe0,
+        X25519 = 0xe1,
+        MlDsa44 = 0xe2,
+        MlDsa65 = 0xe3,
+        MlDsa87 = 0xe4,
+        MlKem512 = 0xe5,
+        MlKem768 = 0xe6,
+        MlKem1024 = 0xe7,
+        HybridMlKem768P256 = 0xe8,
+        HybridMlKem768X25519 = 0xe9,
+        HybridMlKem1024P384 = 0xea,
+        CompositeMlDsa44P256 = 0xeb,
+        CompositeMlDsa65P384 = 0xec,
+        CompositeMlDsa87P384 = 0xed,
+        CompositeMlDsa44Ed25519 = 0xee,
+    }
 }
 
 impl PivAlgorithm {
-    fn from_id(id: u8) -> Option<Self> {
-        match id {
-            0x05 => Some(Self::Rsa3072),
-            0x06 => Some(Self::Rsa1024),
-            0x07 => Some(Self::Rsa2048),
-            0x11 => Some(Self::EccP256),
-            0x14 => Some(Self::EccP384),
-            0x16 => Some(Self::Rsa4096),
-            0xe0 => Some(Self::Ed25519),
-            0xe1 => Some(Self::X25519),
-            0xe2 => Some(Self::MlDsa44),
-            0xe3 => Some(Self::MlDsa65),
-            0xe4 => Some(Self::MlDsa87),
-            0xe5 => Some(Self::MlKem512),
-            0xe6 => Some(Self::MlKem768),
-            0xe7 => Some(Self::MlKem1024),
-            0xe8 => Some(Self::HybridMlKem768P256),
-            0xe9 => Some(Self::HybridMlKem768X25519),
-            0xea => Some(Self::HybridMlKem1024P384),
-            0xeb => Some(Self::CompositeMlDsa44P256),
-            0xec => Some(Self::CompositeMlDsa65P384),
-            0xed => Some(Self::CompositeMlDsa87P384),
-            0xee => Some(Self::CompositeMlDsa44Ed25519),
-            _ => None,
-        }
-    }
-
     const fn ml_dsa_parameter_set(self) -> Option<MlDsaParameterSet> {
         match self.key_kind() {
             Some(KeyKind::MlDsa(set)) => Some(set),
@@ -940,7 +903,7 @@ impl PivApplet {
         {
             return Err("persistent PIV state has invalid retry counters");
         }
-        let management_algorithm = ManagementAlgorithm::from_id(
+        let management_algorithm = ManagementAlgorithm::from_byte(
             management_algorithm.ok_or("persistent PIV state has no management algorithm")?,
         )
         .ok_or("persistent PIV state management algorithm is unsupported")?;
@@ -1313,7 +1276,7 @@ impl PivApplet {
         {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         }
-        let Some(algorithm) = unique_byte_field(&fields, 0x80).and_then(PivAlgorithm::from_id)
+        let Some(algorithm) = unique_byte_field(&fields, 0x80).and_then(PivAlgorithm::from_byte)
         else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
@@ -1343,7 +1306,7 @@ impl PivApplet {
         if !valid_key_slot(command.p2) {
             return ResponseApdu::status(STATUS_INCORRECT_PARAMETERS);
         }
-        let Some(algorithm) = PivAlgorithm::from_id(command.p1) else {
+        let Some(algorithm) = PivAlgorithm::from_byte(command.p1) else {
             return ResponseApdu::status(STATUS_INCORRECT_PARAMETERS);
         };
         if command.p2 == SLOT_ATTESTATION && !algorithm.can_sign_attestations() {
@@ -2010,7 +1973,7 @@ impl PivApplet {
         let Some((&length, key)) = request.split_first() else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
-        let Some(algorithm) = ManagementAlgorithm::from_id(algorithm) else {
+        let Some(algorithm) = ManagementAlgorithm::from_byte(algorithm) else {
             return ResponseApdu::status(STATUS_INCORRECT_DATA);
         };
         if reference != REFERENCE_MANAGEMENT_KEY
@@ -2119,7 +2082,7 @@ fn decode_persistent_keys(
         if !valid_key_slot(slot) {
             return Err("persistent PIV key slot is unsupported");
         }
-        let algorithm = PivAlgorithm::from_id(
+        let algorithm = PivAlgorithm::from_byte(
             decoder
                 .u8()
                 .map_err(|_| "persistent PIV key has an invalid algorithm")?,
@@ -2358,6 +2321,24 @@ fn push_tlv(output: &mut Vec<u8>, tag: u32, value: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn algorithm_bytes_round_trip_and_reserved_values_stay_unassigned() {
+        for byte in 0..=u8::MAX {
+            let algorithm = PivAlgorithm::from_byte(byte);
+            assert_eq!(
+                algorithm.is_some(),
+                matches!(byte, 0x05..=0x07 | 0x11 | 0x14 | 0x16 | 0xe0..=0xee)
+            );
+            assert!(algorithm.is_none_or(|a| a as u8 == byte));
+            let management = ManagementAlgorithm::from_byte(byte);
+            assert_eq!(
+                management.is_some(),
+                matches!(byte, 0x03 | 0x08 | 0x0a | 0x0c)
+            );
+            assert!(management.is_none_or(|a| a as u8 == byte));
+        }
+    }
+
     #[test]
     fn composite_ml_dsa_generate_import_sign_attest_and_persist() {
         for algorithm in [

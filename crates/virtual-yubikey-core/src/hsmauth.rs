@@ -61,20 +61,10 @@ const MAX_RETRIES: u8 = 8;
 const SCP11_SHARED_INFO: [u8; 3] = [0x3c, 0x88, 0x10];
 const FACTORY_MANAGEMENT_KEY: [u8; MANAGEMENT_KEY_LENGTH] = [0; MANAGEMENT_KEY_LENGTH];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum Algorithm {
-    Aes128YubicoAuthentication = 38,
-    EcP256YubicoAuthentication = 39,
-}
-
-impl Algorithm {
-    fn from_id(id: u8) -> Option<Self> {
-        match id {
-            38 => Some(Self::Aes128YubicoAuthentication),
-            39 => Some(Self::EcP256YubicoAuthentication),
-            _ => None,
-        }
+wire_enum! {
+    enum Algorithm {
+        Aes128YubicoAuthentication = 38,
+        EcP256YubicoAuthentication = 39,
     }
 }
 
@@ -312,7 +302,7 @@ impl HsmAuthApplet {
         if self.credentials.len() >= MAX_CREDENTIALS {
             return ResponseApdu::status(STATUS_NOT_ENOUGH_MEMORY);
         }
-        let Some(algorithm) = single_byte(tlvs[2].value).and_then(Algorithm::from_id) else {
+        let Some(algorithm) = single_byte(tlvs[2].value).and_then(Algorithm::from_byte) else {
             return ResponseApdu::status(STATUS_WRONG_DATA);
         };
         let (secret, password_index) = match algorithm {
@@ -901,7 +891,7 @@ fn decode_credentials(
         {
             return Err("persistent YubiHSM Auth label is invalid or duplicated");
         }
-        let algorithm = Algorithm::from_id(
+        let algorithm = Algorithm::from_byte(
             decoder
                 .u8()
                 .map_err(|_| "invalid persistent YubiHSM Auth algorithm")?,
@@ -1001,6 +991,15 @@ fn parse_tlvs(mut encoded: &[u8]) -> Result<Vec<Tlv<'_>>, ()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn algorithm_bytes_round_trip_and_reserved_values_stay_unassigned() {
+        for byte in 0..=u8::MAX {
+            let algorithm = Algorithm::from_byte(byte);
+            assert_eq!(algorithm.is_some(), matches!(byte, 38 | 39));
+            assert!(algorithm.is_none_or(|a| a as u8 == byte));
+        }
+    }
+
     use super::*;
 
     const PASSWORD: [u8; CREDENTIAL_PASSWORD_LENGTH] = [0x33; CREDENTIAL_PASSWORD_LENGTH];

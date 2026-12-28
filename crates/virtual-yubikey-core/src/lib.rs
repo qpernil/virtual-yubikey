@@ -7,6 +7,24 @@
 #[cfg(unix)]
 pub mod storage;
 
+// Define each applet algorithm byte once, including gaps in the wire format.
+macro_rules! wire_enum {
+    (enum $name:ident { $($variant:ident = $byte:literal,)+ }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[repr(u8)]
+        enum $name { $($variant = $byte,)+ }
+
+        impl $name {
+            const fn from_byte(value: u8) -> Option<Self> {
+                match value {
+                    $($byte => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 mod cbor;
 mod certificate;
 mod crypto;
