@@ -284,7 +284,7 @@ fn version_five_migration_preserves_attestation_and_initializes_wrapping_lazily(
     register(&mut state);
     let encoded = Zeroizing::new(state.encode_persistent().unwrap());
     let mut decoder = minicbor::Decoder::new(&encoded);
-    assert_eq!(decoder.map().unwrap(), Some(10));
+    assert_eq!(decoder.map().unwrap(), Some(11));
     let start = decoder.position();
     for _ in 0..8 {
         decoder.skip().unwrap();
@@ -471,6 +471,7 @@ fn corrupt_or_missing_wrapping_metadata_fails_restoration() {
     ] {
         let mut broken = Zeroizing::new(vec![if counter.is_some() { 0xaa } else { 0xa9 }]);
         broken.extend_from_slice(&encoded[start..end]);
+        broken[2] = 6; // Isolate wrapping metadata from the version 8 policy.
         let mut encoder = minicbor::Encoder::new(&mut *broken);
         encoder.u8(9).unwrap().bytes(&key).unwrap();
         if let Some(counter) = counter {
@@ -481,7 +482,7 @@ fn corrupt_or_missing_wrapping_metadata_fails_restoration() {
         );
     }
     let mut duplicate = Zeroizing::new(encoded.to_vec());
-    duplicate[0] = 0xab;
+    duplicate[0] += 1;
     minicbor::Encoder::new(&mut *duplicate)
         .u8(9)
         .unwrap()

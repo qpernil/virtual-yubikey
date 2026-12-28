@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 pub(super) const MC: u8 = 0x01;
 pub(super) const GA: u8 = 0x02;
 pub(super) const CM: u8 = 0x04;
+pub(super) const ACFG: u8 = 0x20;
 pub(super) const PCMR: u8 = 0x40;
 
 #[derive(Clone)]

@@ -15,8 +15,10 @@ An already-selected application whose entire capability is disabled rejects
 commands with `6985`. HID rejects disabled MSG/CBOR commands with
 `CTAPHID_ERROR/INVALID_CMD`. INIT advertises CBOR only when FIDO2 is enabled and
 sets NMSG when U2F is disabled. CTAP2 GetInfo includes `U2F_V2` only while U2F
-is enabled. CTAP2 assertions of existing U2F handles remain available through
-the enabled CTAP2 protocol.
+is enabled and Always UV is off. [Always UV](u2f.md#persistence-and-reset)
+blocks U2F registration and authentication independently of the USB mask.
+CTAP2 assertions of existing U2F handles remain available through the enabled
+CTAP2 protocol subject to its verification policy.
 
 The worker's HID and CCID transports share one Management state. A write through
 either transport affects both. OpenPGP, PIV and YubiHSM Auth capability bits also

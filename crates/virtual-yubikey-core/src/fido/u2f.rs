@@ -124,6 +124,9 @@ fn exchange_inner(
     if command.cla != 0 {
         return status(0x6e00);
     }
+    if state.policy.always_uv && matches!(command.ins, 1 | 2) {
+        return status(0x6986); // SW_COMMAND_NOT_ALLOWED
+    }
     if !matches!(command.ins, 1..=3) {
         return status(0x6d00);
     }

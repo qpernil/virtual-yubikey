@@ -951,9 +951,7 @@ fn serve_ccid(
                             },
                             &mut |protocol, request| {
                                 force_fido |= matches!(protocol, FidoProtocol::U2f)
-                                    || request.first() == Some(&0x02)
-                                    || request.first() == Some(&0x06)
-                                    || request.first() == Some(&0x07);
+                                    || requires_ctap_flush(request);
                                 match exchange_shared_fido(
                                     &fido,
                                     &fido_operations,
@@ -1282,6 +1280,13 @@ impl HidReader {
 }
 
 #[cfg(unix)]
+fn requires_ctap_flush(request: &[u8]) -> bool {
+    // Persist counters, PIN state, reset and configuration before either
+    // transport acknowledges the change, even in batched mode.
+    matches!(request.first(), Some(0x02 | 0x06 | 0x07 | 0x08 | 0x0d))
+}
+
+#[cfg(unix)]
 fn exchange_persistent_fido_with_keepalives(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
     input: &mut File,
@@ -1309,9 +1314,7 @@ fn exchange_persistent_fido_with_keepalives(
         .then(|| fido.record_mutation())
         .transpose()?;
     drop(state);
-    if matches!(request.first(), Some(0x02 | 0x06 | 0x07)) && mutation.is_some() {
-        // Signature counters, PIN retries and reset must survive power loss after
-        // a response, including when credential writes use batched persistence.
+    if requires_ctap_flush(request) && mutation.is_some() {
         fido.flush()?;
     }
     Ok((response, mutation))

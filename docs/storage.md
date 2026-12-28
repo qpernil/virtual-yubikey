@@ -14,7 +14,7 @@ For serial `12345678`, every host uses these files in its selected directory:
 
 | File | Durable state |
 | --- | --- |
-| `fido-12345678.cbor` | CTAP2 credentials and protection levels, U2F wrapping key and global counter, PIN state, retry policy and attestation identity |
+| `fido-12345678.cbor` | CTAP2 credentials and protection levels, U2F wrapping key and global counter, PIN state, authenticator configuration and attestation identities |
 | `piv-12345678.cbor` | Keys, objects, PIN/PUK policy and attestation identity |
 | `openpgp-12345678.cbor` | Keys, certificates, PIN verifiers, counters, metadata and lifecycle |
 | `oath-12345678.cbor` | Credentials, application ID/access key, HOTP counters and increasing TOTP challenges |
@@ -60,9 +60,10 @@ operations. These runtime ownership choices do not change the stored records.
 The writer takes runtime locks only to encode requested applet snapshots.
 Commands release runtime state locks before waiting for receipts or flushing,
 including FIDO PIN operations routed through CCID. Long-running commands can
-delay snapshots. FIDO signature counters, PIN changes/retries, reset, and U2F wrapping-key
-mutations, OATH mutations and Management configuration writes are flushed before their response;
-embedded hosts conservatively flush all FIDO mutations. The USB writer snapshots
+delay snapshots. FIDO signature counters, PIN changes/retries, reset, authenticator
+configuration, U2F wrapping-key mutations, OATH mutations and Management
+configuration writes are flushed before their response.
+Embedded hosts conservatively flush all FIDO mutations. The USB writer snapshots
 Management separately from FIDO and CCID runtime locks.
 
 Hosts flush on quiesce/ejection and join the writer on shutdown. Storage contains

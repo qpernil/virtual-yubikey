@@ -17,9 +17,10 @@ use software_key_core::{
 use std::fmt;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+mod config;
 mod token;
 pub(crate) mod u2f;
-use token::{CM, GA, MC, PCMR, Token};
+use token::{ACFG, CM, GA, MC, PCMR, Token};
 
 fn sha256(data: &[u8]) -> Vec<u8> {
     software_key_core::digest::HashAlgorithm::Sha256.digest(data)
@@ -32,6 +33,7 @@ const AUTHENTICATOR_CLIENT_PIN: u8 = 0x06;
 const AUTHENTICATOR_GET_NEXT_ASSERTION: u8 = 0x08;
 const AUTHENTICATOR_CREDENTIAL_MANAGEMENT: u8 = 0x0a;
 const AUTHENTICATOR_SELECTION: u8 = 0x0b;
+const AUTHENTICATOR_CONFIG: u8 = 0x0d;
 const CTAP2_OK: u8 = 0;
 const CTAP1_ERR_INVALID_COMMAND: u8 = 0x01;
 const CTAP1_ERR_INVALID_PARAMETER: u8 = 0x02;
@@ -47,12 +49,13 @@ const CTAP2_ERR_PIN_BLOCKED: u8 = 0x32;
 const CTAP2_ERR_PIN_AUTH_INVALID: u8 = 0x33;
 const CTAP2_ERR_PIN_AUTH_BLOCKED: u8 = 0x34;
 const CTAP2_ERR_PIN_NOT_SET: u8 = 0x35;
+const CTAP2_ERR_PUAT_REQUIRED: u8 = 0x36;
 const CTAP2_ERR_PIN_POLICY_VIOLATION: u8 = 0x37;
 const CTAP2_ERR_OTHER: u8 = 0x7f;
 const PIN_RETRIES: u8 = 8;
 pub(crate) const MAX_RESIDENT_CREDENTIALS: usize = 100;
 const MAX_CTAP_MESSAGE_SIZE: u16 = 7609;
-const PERSISTENT_STATE_VERSION: u8 = 7;
+const PERSISTENT_STATE_VERSION: u8 = 8;
 
 const CKR_ARGUMENTS_BAD: u64 = 1;
 const CKR_DEVICE_ERROR: u64 = 2;
@@ -80,6 +83,7 @@ pub(crate) struct FidoState {
     u2f_counter: u32,
     pub(super) u2f_enabled: bool,
     reset_deadline: Option<std::time::Instant>,
+    policy: config::Policy,
     pin: Option<Zeroizing<Vec<u8>>>,
     pin_retries: u8,
     consecutive_pin_failures: u8,
@@ -267,6 +271,7 @@ impl FidoState {
             u2f_counter: 0,
             u2f_enabled: true,
             reset_deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+            policy: config::Policy::default(),
             pin: configuration.initial_pin.map(Zeroizing::new),
             pin_retries: PIN_RETRIES,
             consecutive_pin_failures: 0,
@@ -378,7 +383,7 @@ impl FidoState {
         let mut output = Vec::new();
         let mut encoder = Encoder::new(&mut output);
         encoder
-            .map(10)
+            .map(11)
             .map_err(|_| "cannot encode persistent FIDO state")?
             .u8(1)
             .map_err(|_| "cannot encode persistent FIDO state")?
@@ -483,22 +488,7 @@ impl FidoState {
         encoder
             .u8(8)
             .map_err(|_| "cannot encode FIDO attestation")?;
-        if let Some(identity) = &self.attestation {
-            let key = identity
-                .serialized_key()
-                .map_err(|_| "cannot serialize FIDO attestation key")?;
-            encoder
-                .array(2)
-                .map_err(|_| "cannot encode FIDO attestation")?
-                .bytes(&key)
-                .map_err(|_| "cannot encode FIDO attestation")?
-                .bytes(identity.certificate())
-                .map_err(|_| "cannot encode FIDO attestation")?;
-        } else {
-            encoder
-                .array(0)
-                .map_err(|_| "cannot encode FIDO attestation")?;
-        }
+        encode_identity(&mut encoder, self.attestation.as_ref())?;
         encoder
             .u8(9)
             .map_err(|_| "cannot encode U2F wrapping key")?
@@ -508,6 +498,8 @@ impl FidoState {
             .map_err(|_| "cannot encode U2F counter")?
             .u32(self.u2f_counter)
             .map_err(|_| "cannot encode U2F counter")?;
+        encoder.u8(11).map_err(|_| "cannot encode FIDO policy")?;
+        self.policy.encode(&mut encoder)?;
         Ok(output)
     }
 
@@ -531,6 +523,7 @@ impl FidoState {
         let mut attestation = None;
         let mut wrapping_key = None;
         let mut u2f_counter = None;
+        let mut policy = None;
         for _ in 0..fields {
             match decoder
                 .u8()
@@ -592,24 +585,7 @@ impl FidoState {
                     );
                 }
                 8 if attestation.is_none() => {
-                    attestation = Some(
-                        match decoder.array().map_err(|_| "invalid FIDO attestation")? {
-                            Some(0) => None,
-                            Some(2) => {
-                                let key = Zeroizing::new(
-                                    decoder
-                                        .bytes()
-                                        .map_err(|_| "invalid FIDO attestation key")?
-                                        .to_vec(),
-                                );
-                                let cert = decoder
-                                    .bytes()
-                                    .map_err(|_| "invalid FIDO attestation certificate")?;
-                                Some(crate::fido_attestation::Identity::restore(&key, cert)?)
-                            }
-                            _ => return Err("invalid FIDO attestation identity"),
-                        },
-                    );
+                    attestation = Some(decode_identity(&mut decoder)?);
                 }
                 9 if wrapping_key.is_none() => {
                     wrapping_key = Some(Zeroizing::new(
@@ -623,6 +599,8 @@ impl FidoState {
                     u2f_counter = Some(decoder.u32().map_err(|_| "invalid U2F counter")?);
                 }
                 9 | 10 => return Err("duplicate persistent U2F field"),
+                11 if policy.is_none() => policy = Some(config::Policy::decode(&mut decoder)?),
+                11 => return Err("duplicate FIDO policy"),
                 _ => decoder
                     .skip()
                     .map_err(|_| "persistent FIDO state contains invalid data")?,
@@ -689,9 +667,61 @@ impl FidoState {
                 return Err("U2F counter has no wrapping key");
             }
         }
+        if version >= 8 {
+            state.policy = policy.ok_or("missing FIDO policy")?;
+            if state.policy.force_change && state.pin.is_none() {
+                return Err("forced PIN change without a PIN");
+            }
+        }
         state.credentials = credentials;
         Ok(state)
     }
+}
+
+fn encode_identity(
+    encoder: &mut Encoder<&mut Vec<u8>>,
+    identity: Option<&crate::fido_attestation::Identity>,
+) -> Result<(), &'static str> {
+    if let Some(identity) = identity {
+        let key = identity
+            .serialized_key()
+            .map_err(|_| "cannot serialize FIDO attestation key")?;
+        encoder
+            .array(2)
+            .map_err(|_| "cannot encode FIDO attestation")?
+            .bytes(&key)
+            .map_err(|_| "cannot encode FIDO attestation")?
+            .bytes(identity.certificate())
+            .map_err(|_| "cannot encode FIDO attestation")?;
+    } else {
+        encoder
+            .array(0)
+            .map_err(|_| "cannot encode FIDO attestation")?;
+    }
+    Ok(())
+}
+
+fn decode_identity(
+    decoder: &mut minicbor::Decoder<'_>,
+) -> Result<Option<crate::fido_attestation::Identity>, &'static str> {
+    Ok(
+        match decoder.array().map_err(|_| "invalid FIDO attestation")? {
+            Some(0) => None,
+            Some(2) => {
+                let key = Zeroizing::new(
+                    decoder
+                        .bytes()
+                        .map_err(|_| "invalid FIDO attestation key")?
+                        .to_vec(),
+                );
+                let cert = decoder
+                    .bytes()
+                    .map_err(|_| "invalid FIDO attestation certificate")?;
+                Some(crate::fido_attestation::Identity::restore(&key, cert)?)
+            }
+            _ => return Err("invalid FIDO attestation identity"),
+        },
+    )
 }
 
 fn decode_persistent_credential(
@@ -882,6 +912,9 @@ fn exchange_inner(state: &mut FidoState, request: &[u8]) -> Result<Vec<u8>, Erro
             authenticator_get_next_assertion(state)
         }
         AUTHENTICATOR_CREDENTIAL_MANAGEMENT => authenticator_credential_management(state, payload),
+        AUTHENTICATOR_CONFIG => Ok(vec![
+            config::configure(state, payload).err().unwrap_or(CTAP2_OK),
+        ]),
         AUTHENTICATOR_SELECTION if payload.is_empty() => Ok(vec![CTAP2_OK]),
         _ => Ok(vec![CTAP1_ERR_INVALID_COMMAND]),
     }
@@ -898,6 +931,7 @@ fn authenticator_reset(state: &mut FidoState) -> Result<Vec<u8>, Error> {
     let mut token = Zeroizing::new(vec![0; 32]);
     getrandom::fill(&mut token).map_err(|_| Error)?;
     state.reset_connection();
+    state.policy = config::Policy::default();
     state.pin = None;
     state.pin_retries = PIN_RETRIES;
     state.consecutive_pin_failures = 0;
@@ -923,6 +957,8 @@ struct PreviewRequest {
     algorithms: Vec<i64>,
     resident_key: bool,
     protection: Option<CredProtect>,
+    min_pin_requested: bool,
+    enterprise: Option<u8>,
     user_presence: Option<bool>,
     preview_requested: bool,
     signing_key_handle: Option<Vec<u8>>,
@@ -1144,6 +1180,10 @@ fn decode_extensions(
         .ok_or(CTAP2_ERR_INVALID_CBOR)?;
     for _ in 0..count {
         let name = decoder.str().map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
+        if registration && name == "minPinLength" {
+            request.min_pin_requested = decoder.bool().map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
+            continue;
+        }
         if registration && name == "credProtect" {
             if request.protection.is_some() {
                 return Err(CTAP2_ERR_INVALID_CBOR);
@@ -1260,6 +1300,12 @@ fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequ
                         .to_vec(),
                 )
             }
+            10 if !assertion => {
+                if request.enterprise.is_some() {
+                    return Err(CTAP2_ERR_INVALID_CBOR);
+                }
+                request.enterprise = Some(decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?);
+            }
             9 if !assertion && request.protocol.is_none() => {
                 request.protocol = Some(decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?)
             }
@@ -1272,14 +1318,14 @@ fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequ
     Ok(request)
 }
 
-struct CredentialManagementRequest {
+struct SubcommandRequest {
     subcommand: u8,
     parameters: Option<Vec<u8>>,
     protocol: Option<u8>,
     auth: Option<Vec<u8>>,
 }
 
-fn decode_credential_management_request(payload: &[u8]) -> Result<CredentialManagementRequest, u8> {
+fn decode_subcommand(payload: &[u8]) -> Result<SubcommandRequest, u8> {
     let mut decoder = minicbor::Decoder::new(payload);
     let count = decoder
         .map()
@@ -1310,13 +1356,14 @@ fn decode_credential_management_request(payload: &[u8]) -> Result<CredentialMana
                         .to_vec(),
                 )
             }
+            1..=4 => return Err(CTAP2_ERR_INVALID_CBOR),
             _ => decoder.skip().map_err(|_| CTAP2_ERR_INVALID_CBOR)?,
         }
     }
     if decoder.position() != payload.len() {
         return Err(CTAP2_ERR_INVALID_CBOR);
     }
-    Ok(CredentialManagementRequest {
+    Ok(SubcommandRequest {
         subcommand: subcommand.ok_or(CTAP2_ERR_MISSING_PARAMETER)?,
         parameters,
         protocol,
@@ -1546,7 +1593,7 @@ fn authenticator_credential_management(
     state: &mut FidoState,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let request = match decode_credential_management_request(payload) {
+    let request = match decode_subcommand(payload) {
         Ok(request) => request,
         Err(status) => return Ok(vec![status]),
     };
@@ -1832,6 +1879,7 @@ fn encode_rsa(algorithm: i64, modulus: &[u8], exponent: &[u8]) -> Result<Vec<u8>
 struct RegistrationExtensions<'a> {
     protection: Option<CredProtect>,
     preview: Option<&'a [u8]>,
+    min_pin: Option<u8>,
 }
 
 fn authenticator_data(
@@ -1847,8 +1895,9 @@ fn authenticator_data(
     if user_verified {
         flags |= 0x04;
     }
-    let count =
-        u64::from(extensions.protection.is_some()) + u64::from(extensions.preview.is_some());
+    let count = u64::from(extensions.protection.is_some())
+        + u64::from(extensions.preview.is_some())
+        + u64::from(extensions.min_pin.is_some());
     if count > 0 {
         flags |= 0x80;
     }
@@ -1875,6 +1924,13 @@ fn authenticator_data(
         if let Some(preview) = extensions.preview {
             encoder.str("previewSign").map_err(|_| Error)?;
             encoder.writer_mut().extend_from_slice(preview);
+        }
+        if let Some(length) = extensions.min_pin {
+            encoder
+                .str("minPinLength")
+                .map_err(|_| Error)?
+                .u8(length)
+                .map_err(|_| Error)?;
         }
     }
     Ok(data)
@@ -1905,8 +1961,20 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
             }
             true
         }
+        (None, None) if state.policy.always_uv => return Ok(vec![CTAP2_ERR_PUAT_REQUIRED]),
         (None, None) => false,
         _ => return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]),
+    };
+    // Only platform-managed enterprise attestation is available. A vendor
+    // request has no preconfigured RP list and uses ordinary attestation.
+    let enterprise = match request.enterprise {
+        None => false,
+        Some(_) if state.policy.enterprise.is_none() => {
+            return Ok(vec![CTAP1_ERR_INVALID_PARAMETER]);
+        }
+        Some(1) => false,
+        Some(2) => true,
+        Some(_) => return Ok(vec![0x2c]), // CTAP2_ERR_INVALID_OPTION
     };
     let Some(algorithm) = state.select_credential_algorithm(&request.algorithms) else {
         return Ok(vec![CTAP2_ERR_UNSUPPORTED_ALGORITHM]);
@@ -1945,11 +2013,17 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     };
     let parent_secret = CredentialPrivateKey::generate(algorithm)?;
     let parent_cose = parent_secret.public_key_cose()?;
-    if state.attestation.is_none() {
+    if !enterprise && state.attestation.is_none() {
         state.attestation = Some(crate::fido_attestation::Identity::generate()?);
         state.persistent_change = true;
     }
-    let identity = state.attestation.as_ref().ok_or(Error)?;
+    let identity = if enterprise {
+        &state.policy.enterprise
+    } else {
+        &state.attestation
+    }
+    .as_ref()
+    .ok_or(Error)?;
     let (extension_output, unsigned_extension, preview) = if request.preview_requested {
         let mut algorithm_output = Vec::new();
         Encoder::new(&mut algorithm_output)
@@ -2012,6 +2086,8 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         RegistrationExtensions {
             preview: extension_output.as_deref(),
             protection: request.protection,
+            min_pin: (request.min_pin_requested && state.policy.min_pin_rps.contains(&rp_id))
+                .then_some(state.policy.min_pin),
         },
         0,
         user_verified,
@@ -2019,7 +2095,7 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     let mut response = vec![CTAP2_OK];
     let mut encoder = Encoder::new(&mut response);
     encoder
-        .map(if unsigned_extension.is_some() { 4 } else { 3 })
+        .map(3 + u64::from(enterprise) + u64::from(unsigned_extension.is_some()))
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .u8(1)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
@@ -2033,6 +2109,13 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .writer_mut()
         .extend_from_slice(&identity.statement(&outer_auth_data, client_data_hash)?);
+    if enterprise {
+        encoder
+            .u8(4)
+            .map_err(|_| Error)?
+            .bool(true)
+            .map_err(|_| Error)?;
+    }
     if let Some(attestation) = unsigned_extension {
         encoder
             .u8(6)
@@ -2092,6 +2175,7 @@ fn authenticator_get_assertion(state: &mut FidoState, payload: &[u8]) -> Result<
             }
             true
         }
+        (None, None) if state.policy.always_uv => return Ok(vec![CTAP2_ERR_PUAT_REQUIRED]),
         (None, None) => false,
         _ => return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]),
     };
@@ -2302,63 +2386,73 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
     let encrypted_identifier = encrypted_device_identifier(state)?;
     let mut response = vec![CTAP2_OK];
     let mut encoder = Encoder::new(&mut response);
+    let configurable = state.permissioned_pin_uv_auth_tokens;
+    let u2f = state.u2f_enabled && !state.policy.always_uv;
     encoder
-        .map(10)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map(if configurable { 12 } else { 10 })
+        .map_err(|_| Error)?
         .u8(1)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .array(if state.u2f_enabled { 3 } else { 2 })
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-    if state.u2f_enabled {
-        encoder
-            .str("U2F_V2")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
+        .map_err(|_| Error)?
+        .array(if u2f { 3 } else { 2 })
+        .map_err(|_| Error)?;
+    if u2f {
+        encoder.str("U2F_V2").map_err(|_| Error)?;
     }
     encoder
         .str("FIDO_2_0")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
         .str("FIDO_2_1")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
         .u8(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .array(2)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
+        .array(if configurable { 3 } else { 2 })
+        .map_err(|_| Error)?
         .str("credProtect")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
         .str("previewSign")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?;
+    if configurable {
+        encoder.str("minPinLength").map_err(|_| Error)?;
+    }
+    encoder
         .u8(3)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
         .bytes(&[0x50; 16])
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
         .u8(4)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .map(6)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("rk")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(true)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("plat")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(false)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("credMgmt")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(true)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("clientPin")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(state.pin.is_some())
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("perCredMgmtRO")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(state.permissioned_pin_uv_auth_tokens && state.pin_uv_auth_protocols.contains(&2))
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .str("pinUvAuthToken")
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .bool(state.permissioned_pin_uv_auth_tokens)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?;
+    // Keep CTAP canonical CBOR order (encoded length, then lexical order).
+    let options = [
+        (
+            "ep",
+            configurable.then_some(state.policy.enterprise.is_some()),
+        ),
+        ("rk", Some(true)),
+        ("plat", Some(false)),
+        ("alwaysUv", configurable.then_some(state.policy.always_uv)),
+        ("credMgmt", Some(true)),
+        ("authnrCfg", configurable.then_some(true)),
+        ("clientPin", Some(state.pin.is_some())),
+        (
+            "perCredMgmtRO",
+            Some(configurable && state.pin_uv_auth_protocols.contains(&2)),
+        ),
+        ("pinUvAuthToken", Some(configurable)),
+        ("setMinPINLength", configurable.then_some(true)),
+    ];
+    encoder
+        .map(options.iter().filter(|(_, v)| v.is_some()).count() as u64)
+        .map_err(|_| Error)?;
+    for (name, value) in options {
+        if let Some(value) = value {
+            encoder
+                .str(name)
+                .map_err(|_| Error)?
+                .bool(value)
+                .map_err(|_| Error)?;
+        }
+    }
+    encoder
         .u8(5)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .u16(MAX_CTAP_MESSAGE_SIZE)
@@ -2402,11 +2496,26 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
             .str("public-key")
             .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
     }
+    if configurable {
+        encoder
+            .u8(12)
+            .map_err(|_| Error)?
+            .bool(state.policy.force_change)
+            .map_err(|_| Error)?;
+    }
     encoder
         .u8(13)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(4)
-        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .map_err(|_| Error)?
+        .u8(state.policy.min_pin)
+        .map_err(|_| Error)?;
+    if configurable {
+        encoder
+            .u8(16)
+            .map_err(|_| Error)?
+            .u8(config::MAX_RP_IDS)
+            .map_err(|_| Error)?;
+    }
+    encoder
         .u8(25)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .bytes(&encrypted_identifier)
@@ -2641,7 +2750,7 @@ fn set_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>, 
         Ok(value) => value,
         Err(status) => return Ok(vec![status]),
     };
-    let Some(pin) = padded_pin(&plaintext) else {
+    let Some(pin) = padded_pin(&plaintext, state.policy.min_pin) else {
         return Ok(vec![CTAP2_ERR_PIN_POLICY_VIOLATION]);
     };
     state.pin = Some(Zeroizing::new(pin));
@@ -2684,9 +2793,18 @@ fn change_pin(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8
         Ok(value) => value,
         Err(status) => return Ok(vec![status]),
     };
-    let Some(pin) = padded_pin(&plaintext) else {
+    let Some(pin) = padded_pin(&plaintext, state.policy.min_pin) else {
         return Ok(vec![CTAP2_ERR_PIN_POLICY_VIOLATION]);
     };
+    if state.policy.force_change
+        && state
+            .pin
+            .as_ref()
+            .is_some_and(|old| bool::from(old.as_slice().ct_eq(&pin)))
+    {
+        return Ok(vec![CTAP2_ERR_PIN_POLICY_VIOLATION]);
+    }
+    state.policy.force_change = false;
     state.pin = Some(Zeroizing::new(pin));
     state.invalidate_pin_tokens()?;
     state.key_agreement = None;
@@ -2710,7 +2828,7 @@ fn pin_token(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>
         if permissions == 0 {
             return Ok(vec![CTAP1_ERR_INVALID_PARAMETER]);
         }
-        if permissions & 0x38 != 0
+        if permissions & !(MC | GA | CM | ACFG | PCMR) != 0
             || (permissions & PCMR != 0 && (permissions & 0x3f != 0 || request.protocol != Some(2)))
         {
             return Ok(vec![CTAP2_ERR_UNAUTHORIZED_PERMISSION]);
@@ -2718,7 +2836,7 @@ fn pin_token(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>
         if permissions & (MC | GA) != 0 && request.rp_id.is_none() {
             return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]);
         }
-        permissions & (MC | GA | CM | PCMR)
+        permissions
     };
     if state.pin.is_none() {
         return Ok(vec![CTAP2_ERR_PIN_NOT_SET]);
@@ -2736,6 +2854,13 @@ fn pin_token(state: &mut FidoState, request: ClientPinRequest) -> Result<Vec<u8>
     };
     if let Err(status) = state.verify_pin_hash(protocol, &shared, &hash) {
         return Ok(vec![status]);
+    }
+    if state.policy.force_change {
+        return Ok(vec![if request.subcommand == Some(5) {
+            CTAP2_ERR_PIN_INVALID
+        } else {
+            CTAP2_ERR_PIN_POLICY_VIOLATION
+        }]);
     }
     let encrypted = if permissions == PCMR {
         state.persistent_token_granted = true;
@@ -2897,14 +3022,14 @@ fn authenticate(protocol: u8, key: &[u8], message: &[u8], supplied: Option<&[u8]
     bool::from(expected.ct_eq(supplied))
 }
 
-fn padded_pin(plaintext: &[u8]) -> Option<Vec<u8>> {
+fn padded_pin(plaintext: &[u8], minimum: u8) -> Option<Vec<u8>> {
     let end = plaintext
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(plaintext.len());
     let pin = plaintext.get(..end)?;
     let text = std::str::from_utf8(pin).ok()?;
-    if pin.len() > 63 || !(4..=63).contains(&text.chars().count()) {
+    if pin.len() > 63 || text.chars().count() < usize::from(minimum) {
         return None;
     }
     Some(pin.to_vec())
@@ -2931,7 +3056,7 @@ mod tests {
             for end in 0..=input.len() {
                 let _ = super::decode_preview_request(&input[..end], true);
                 let _ = super::decode_preview_request(&input[..end], false);
-                let _ = super::decode_credential_management_request(&input[..end]);
+                let _ = super::decode_subcommand(&input[..end]);
             }
         }
     }
@@ -3073,7 +3198,7 @@ mod tests {
     #[test]
     fn invalid_permission_requests_do_not_consume_pin_retries() {
         let mut state = FidoState::new([0x11; 16], FidoConfiguration::default());
-        for permissions in [8, 16, 32, PCMR | CM, PCMR | MC] {
+        for permissions in [8, 16, 128, PCMR | ACFG, PCMR | CM, PCMR | MC] {
             assert_eq!(
                 issue_authorization(&mut state, 2, permissions, None),
                 Err(CTAP2_ERR_UNAUTHORIZED_PERMISSION)
@@ -3599,12 +3724,16 @@ mod tests {
         assert_eq!(
             options,
             [
+                ("ep".to_owned(), false),
                 ("rk".to_owned(), true),
                 ("plat".to_owned(), false),
+                ("alwaysUv".to_owned(), false),
                 ("credMgmt".to_owned(), true),
+                ("authnrCfg".to_owned(), true),
                 ("clientPin".to_owned(), true),
                 ("perCredMgmtRO".to_owned(), true),
                 ("pinUvAuthToken".to_owned(), true),
+                ("setMinPINLength".to_owned(), true),
             ]
         );
         assert_eq!(encrypted_identifier.unwrap().len(), AES_BLOCK_SIZE * 2);

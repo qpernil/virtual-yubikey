@@ -170,6 +170,275 @@ fn cred_protect_invalid_levels_do_not_create_credentials() {
     }
 }
 
+fn option(state: &mut FidoState, name: &str) -> bool {
+    let info = exchange(state, &[4]);
+    let mut options = field(&info, 4);
+    for _ in 0..options.map().unwrap().unwrap() {
+        let key = options.str().unwrap();
+        let value = options.bool().unwrap();
+        if key == name {
+            return value;
+        }
+    }
+    panic!("missing option {name}");
+}
+
+fn config_request(sub: u8, params: &[u8], protocol: u8, token: &[u8]) -> Vec<u8> {
+    let mut message = vec![0xff; 32];
+    message.extend_from_slice(&[0x0d, sub]);
+    message.extend_from_slice(params);
+    let mut mac = software_key_core::digest::hmac(
+        software_key_core::digest::HashAlgorithm::Sha256,
+        token,
+        &message,
+    )
+    .unwrap();
+    if protocol == 1 {
+        mac.truncate(16);
+    }
+    let mut request = vec![0x0d];
+    let mut enc = Encoder::new(&mut request);
+    enc.map(3 + u64::from(!params.is_empty()))
+        .unwrap()
+        .u8(1)
+        .unwrap()
+        .u8(sub)
+        .unwrap();
+    if !params.is_empty() {
+        enc.u8(2).unwrap().writer_mut().extend_from_slice(params);
+    }
+    enc.u8(3)
+        .unwrap()
+        .u8(protocol)
+        .unwrap()
+        .u8(4)
+        .unwrap()
+        .bytes(&mac)
+        .unwrap();
+    request
+}
+
+#[test]
+fn config_requires_authenticated_permission_on_both_protocols() {
+    for protocol in [1, 2] {
+        let mut state = fresh();
+        assert_eq!(exchange(&mut state, &[0x0d, 0xa1, 1, 2]), [0x36]);
+        let cm = issue_authorization(&mut state, protocol, CM, None).unwrap();
+        assert_eq!(
+            exchange(&mut state, &config_request(2, &[], protocol, &cm)),
+            [CTAP2_ERR_PIN_AUTH_INVALID]
+        );
+        let token = issue_authorization(&mut state, protocol, 0x20, None).unwrap();
+        let mut wrong = config_request(3, &[0xa1, 1, 6], protocol, &token);
+        wrong[6] = 7;
+        assert_eq!(exchange(&mut state, &wrong), [CTAP2_ERR_PIN_AUTH_INVALID]);
+        assert_eq!(field(&exchange(&mut state, &[4]), 13).u8().unwrap(), 4);
+        let toggle = config_request(2, &[], protocol, &token);
+        assert_eq!(exchange(&mut state, &toggle), [CTAP2_OK]);
+        assert!(option(&mut state, "alwaysUv"));
+        assert_eq!(exchange(&mut state, &toggle), [CTAP2_OK]);
+        assert!(!option(&mut state, "alwaysUv"));
+    }
+}
+
+#[test]
+fn config_always_uv_persists_and_gates_ctap_and_u2f() {
+    let mut state = fresh();
+    assert!(option(&mut state, "authnrCfg"));
+    assert!(!option(&mut state, "alwaysUv"));
+    let token = issue_authorization(&mut state, 2, 0x20, None).unwrap();
+    state.take_persistent_change();
+    assert_eq!(
+        exchange(&mut state, &config_request(2, &[], 2, &token)),
+        [0]
+    );
+    assert!(state.take_persistent_change());
+    let mut state = restart(&state);
+    assert!(option(&mut state, "alwaysUv"));
+    assert!(
+        !exchange(&mut state, &[4])
+            .windows(6)
+            .any(|s| s == b"U2F_V2")
+    );
+    for ins in [1, 2] {
+        let raw = [0, ins, 3, 0];
+        let cmd = u2f::decode(&raw).unwrap();
+        assert_eq!(
+            u2f::exchange(&mut state, &cmd, crate::PresenceAuthorization::Absent)
+                .unwrap()
+                .status,
+            0x6986
+        );
+    }
+    let registration = make_credential_request(RP, 1, &[-7]);
+    assert_eq!(
+        exchange(&mut state, &without_uv(registration.clone())),
+        [0x36]
+    );
+    assert_eq!(
+        exchange_with_vector_authorization(&mut state, &registration)[0],
+        0
+    );
+    assert_eq!(exchange(&mut state, &discover()), [0x36]);
+    let request = get_assertion_request(RP, &state.credentials[0].credential_id, &[9; 32]);
+    assert_eq!(
+        exchange_with_vector_authorization(&mut state, &request)[0],
+        0
+    );
+    assert_eq!(exchange(&mut state, &[7]), [0]);
+    assert!(!option(&mut state, "alwaysUv"));
+    assert!(
+        exchange(&mut state, &[4])
+            .windows(6)
+            .any(|s| s == b"U2F_V2")
+    );
+}
+
+#[test]
+fn config_pin_minimum_persists_and_requires_change() {
+    let mut state = fresh();
+    assert!(option(&mut state, "setMinPINLength"));
+    let token = issue_authorization(&mut state, 2, 0x20, None).unwrap();
+    let set = |length| config_request(3, &[0xa1, 1, length], 2, &token);
+    assert_eq!(exchange(&mut state, &set(6)), [0]);
+    assert_eq!(
+        exchange(&mut state, &set(5)),
+        [CTAP2_ERR_PIN_POLICY_VIOLATION]
+    );
+    assert_eq!(exchange(&mut state, &set(8)), [0]);
+    let mut state = restart(&state);
+    let info = exchange(&mut state, &[4]);
+    assert_eq!(field(&info, 13).u8().unwrap(), 8);
+    assert!(field(&info, 12).bool().unwrap());
+    assert_eq!(
+        issue_authorization(&mut state, 2, CM, None),
+        Err(CTAP2_ERR_PIN_POLICY_VIOLATION)
+    );
+    let legacy = pin_request(&mut state, 1, 5, b"123456", false);
+    assert_eq!(exchange(&mut state, &legacy), [CTAP2_ERR_PIN_INVALID]);
+    let short = pin_request(&mut state, 2, 4, b"123456", false);
+    assert_eq!(
+        exchange(&mut state, &short),
+        [CTAP2_ERR_PIN_POLICY_VIOLATION]
+    );
+    assert_eq!(exchange(&mut state, &[7]), [0]);
+    let info = exchange(&mut state, &[4]);
+    assert_eq!(field(&info, 13).u8().unwrap(), 4);
+    assert!(!field(&info, 12).bool().unwrap());
+}
+
+#[test]
+fn config_explicit_force_change_clears_only_on_pin_change() {
+    let mut state = fresh();
+    let token = issue_authorization(&mut state, 2, 0x20, None).unwrap();
+    let force = config_request(3, &[0xa1, 3, 0xf5], 2, &token);
+    assert_eq!(exchange(&mut state, &force), [0]);
+    assert!(field(&exchange(&mut state, &[4]), 12).bool().unwrap());
+    let change = pin_request(&mut state, 2, 4, b"123456", false);
+    assert_eq!(exchange(&mut state, &change), [0]);
+    assert!(!field(&exchange(&mut state, &[4]), 12).bool().unwrap());
+}
+
+#[test]
+fn config_before_pin_only_allows_reversing_always_uv_once_enabled() {
+    let mut state = fresh();
+    assert_eq!(exchange(&mut state, &[7]), [0]);
+    let toggle = [0x0d, 0xa1, 1, 2];
+    assert_eq!(
+        exchange(&mut state, &[0x0d, 0xa2, 1, 3, 2, 0xa1, 3, 0xf5]),
+        [CTAP2_ERR_PIN_NOT_SET]
+    );
+    assert_eq!(exchange(&mut state, &toggle), [0]);
+    assert_eq!(exchange(&mut state, &[0x0d, 0xa1, 1, 1]), [0x36]);
+    assert_eq!(exchange(&mut state, &toggle), [0]);
+}
+
+#[test]
+fn config_enterprise_attestation_is_opt_in_and_separate() {
+    let mut state = fresh();
+    assert!(!option(&mut state, "ep"));
+    let mut request = make_credential_request(RP, 5, &[-7]);
+    request[1] += 1;
+    request.extend_from_slice(&[10, 2]);
+    assert_eq!(
+        exchange_with_vector_authorization(&mut state, &request)[0],
+        CTAP1_ERR_INVALID_PARAMETER
+    );
+    let token = issue_authorization(&mut state, 2, 0x20, None).unwrap();
+    let enable = config_request(1, &[], 2, &token);
+    assert_eq!(exchange(&mut state, &enable), [0]);
+    assert_eq!(exchange(&mut state, &enable), [0]);
+    let mut state = restart(&state);
+    assert!(option(&mut state, "ep"));
+    let response = exchange_with_vector_authorization(&mut state, &request);
+    assert!(field(&response, 4).bool().unwrap());
+    let enterprise = verify_packed(&response, &[5; 32]);
+    let normal = create_standard_credential(&mut state, RP, 6);
+    assert_ne!(enterprise, verify_packed(&normal, &[6; 32]));
+    let mut state = restart(&state);
+    assert_eq!(
+        enterprise,
+        verify_packed(
+            &exchange_with_vector_authorization(&mut state, &request),
+            &[5; 32]
+        )
+    );
+    assert_eq!(exchange(&mut state, &[7]), [0]);
+    assert!(!option(&mut state, "ep"));
+}
+
+#[test]
+fn config_min_pin_extension_disclosed_only_to_listed_rps() {
+    let mut state = fresh();
+    let mut params = Vec::new();
+    Encoder::new(&mut params)
+        .map(2)
+        .unwrap()
+        .u8(1)
+        .unwrap()
+        .u8(5)
+        .unwrap()
+        .u8(2)
+        .unwrap()
+        .array(1)
+        .unwrap()
+        .str(RP)
+        .unwrap();
+    let token = issue_authorization(&mut state, 2, 0x20, None).unwrap();
+    assert_eq!(
+        exchange(&mut state, &config_request(3, &params, 2, &token)),
+        [0]
+    );
+    let mut state = restart(&state);
+    for rp in [RP, "another.example"] {
+        let mut request = make_credential_request(rp, 1, &[-7]);
+        let mut decoder = minicbor::Decoder::new(&request[1..]);
+        decoder.map().unwrap();
+        for _ in 0..8 {
+            decoder.skip().unwrap();
+        }
+        let offset = decoder.position() + 1;
+        let mut ext = Vec::new();
+        Encoder::new(&mut ext)
+            .u8(6)
+            .unwrap()
+            .map(1)
+            .unwrap()
+            .str("minPinLength")
+            .unwrap()
+            .bool(true)
+            .unwrap();
+        request.splice(offset..offset, ext);
+        request[1] += 1;
+        let response = exchange_with_vector_authorization(&mut state, &request);
+        let data = field(&response, 2).bytes().unwrap();
+        assert_eq!(data[32] & 0x80 != 0, rp == RP);
+        if rp == RP {
+            assert!(data.ends_with(b"\xa1\x6cminPinLength\x05"));
+        }
+    }
+}
+
 #[test]
 fn version_six_preserves_credentials_and_u2f_with_default_policy() {
     let mut state = fresh();
@@ -177,9 +446,9 @@ fn version_six_preserves_credentials_and_u2f_with_default_policy() {
     state.u2f_wrapping_key = Some(Zeroizing::new(vec![0x35; 32]));
     state.u2f_counter = 31;
     let encoded = Zeroizing::new(state.encode_persistent().unwrap());
-    // Build the version 6 shape, without credential field 12.
+    // Build the version 6 shape, without credential field 12 or state field 11.
     let mut decoder = minicbor::Decoder::new(&encoded);
-    assert_eq!(decoder.map().unwrap(), Some(10));
+    assert_eq!(decoder.map().unwrap(), Some(11));
     for _ in 0..6 {
         decoder.skip().unwrap();
     }
@@ -201,6 +470,7 @@ fn version_six_preserves_credentials_and_u2f_with_default_policy() {
     let mut old = Zeroizing::new(encoded[..policy].to_vec());
     old[start] -= 1;
     old.extend_from_slice(&encoded[after_policy..end]);
+    old[0] -= 1;
     old[2] = 6;
     let mut restored =
         FidoState::decode_persistent(&old, [7; 16], FidoConfiguration::default()).unwrap();
@@ -212,6 +482,7 @@ fn version_six_preserves_credentials_and_u2f_with_default_policy() {
     );
     assert_eq!(restored.credentials[0].protection, CredProtect::Optional);
     assert_eq!(exchange(&mut restored, &discover())[0], CTAP2_OK);
+    assert!(!option(&mut restored, "alwaysUv"));
     assert_eq!(restart(&restored).credentials[0].counter, 1);
 
     old[2] = 7;
@@ -252,4 +523,39 @@ fn cred_protect_new_discovery_discards_previous_verified_results() {
         exchange(&mut state, &[AUTHENTICATOR_GET_NEXT_ASSERTION])[0],
         CTAP2_ERR_NO_CREDENTIALS
     );
+}
+
+#[test]
+fn version_seven_preserves_cred_protect_without_authenticator_config() {
+    let mut state = fresh();
+    let request = registration_request(RP, 1, &[-7], None, Some(3));
+    assert_eq!(
+        exchange_with_vector_authorization(&mut state, &request)[0],
+        CTAP2_OK
+    );
+    let mut encoded = Zeroizing::new(state.encode_persistent().unwrap());
+    let mut decoder = minicbor::Decoder::new(&encoded);
+    assert_eq!(decoder.map().unwrap(), Some(11));
+    for _ in 0..10 {
+        decoder.skip().unwrap();
+        decoder.skip().unwrap();
+    }
+    let end = decoder.position();
+    assert_eq!(decoder.u8().unwrap(), 11);
+    encoded.truncate(end);
+    encoded[0] -= 1;
+    // A missing policy is only valid for the older schema.
+    assert!(FidoState::decode_persistent(&encoded, [7; 16], FidoConfiguration::default()).is_err());
+    encoded[2] = 7;
+    let restored =
+        FidoState::decode_persistent(&encoded, [7; 16], FidoConfiguration::default()).unwrap();
+    let mut upgraded = restart(&restored);
+    assert_eq!(upgraded.credentials[0].protection, CredProtect::Required);
+    assert_eq!(
+        exchange(&mut upgraded, &discover()),
+        [CTAP2_ERR_NO_CREDENTIALS]
+    );
+    assert!(!option(&mut upgraded, "alwaysUv"));
+    assert!(!option(&mut upgraded, "ep"));
+    assert_eq!(field(&exchange(&mut upgraded, &[4]), 13).u8().unwrap(), 4);
 }
