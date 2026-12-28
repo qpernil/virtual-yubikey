@@ -107,10 +107,11 @@ including legacy FIPS PIN commands, are unsupported.
 
 ## Persistence and reset
 
-FIDO CBOR schema version 6 retains the wrapping key and global counter alongside
-PIN state, CTAP2 credentials and the attestation identity. Versions 2–5 migrate
-without losing their existing state and initialize U2F material lazily.
-Malformed or incomplete version-6 wrapping-key/counter fields fail restoration.
+FIDO CBOR schema version 7 retains the wrapping key and global counter alongside
+PIN state, CTAP2 credentials, protection policies and the attestation identity.
+Version 6 preserves existing U2F handles and counters during migration.
+Versions 2–5 initialize U2F material lazily. Malformed or incomplete wrapping-key
+or counter fields in versions 6 and 7 fail restoration.
 There is no per-credential growth in the persistent image for U2F registration.
 
 The USB worker flushes wrapping-key and signature-counter changes before

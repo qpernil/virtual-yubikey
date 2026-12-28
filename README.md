@@ -39,7 +39,7 @@ credential management, resident credentials, and `previewSign`.
 | Issuer Security Domain | Persistent SCP03/SCP11 keys, certificate and host-CA administration, allowlists, and a factory P-256 SCP11b identity at KID `13`/KVN `1` |
 | GlobalPlatform secure messaging | Target-side SCP03 and SCP11a/b/c establishment plus C-MAC, C-ENC, R-MAC, and R-ENC around every selectable CCID applet |
 | FIDO U2F | REGISTER, AUTHENTICATE and VERSION over HID MSG and the shared CCID FIDO AID; authenticated wrapped handles, fresh touch, attestation and a persistent global counter; see [U2F](docs/u2f.md) |
-| FIDO2 | Shared CTAP 2.1 authenticator over HID and CCID, Client PIN protocols 1/2, a 100-slot discoverable-credential store, credential management, classical and ML-DSA assertions, and `previewSign` |
+| FIDO2 | Shared CTAP 2.1 authenticator over HID and CCID, Client PIN protocols 1/2, a 100-slot discoverable-credential store, credential management, [credential protection](#fido-credential-protection), classical and ML-DSA assertions, and `previewSign` |
 | Persistent state | Starts with factory applet identities; credentials, private keys, PIN changes, counters, and Security Domain keys and policy are atomically stored per serial under `/var/lib/virtual-yubikey` |
 | Diagnostics | Lifecycle, CCID, SELECT, APDU status, and unsupported-command events in stderr/journal |
 
@@ -352,6 +352,20 @@ it survives restart but cannot create, sign, delete, or update credentials, and
 PIN changes invalidate it. Its secret also protects the encrypted device identifier.
 Protocol-1-only configurations use ordinary credential-management tokens.
 
+## FIDO credential protection
+
+The [CTAP 2.1](https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-20210615.html)
+`credProtect` extension sets the policy for each credential. Registration signs
+the selected level when requested. Credential management reports the stored
+level. A touch establishes presence, while PIN authorization establishes user
+verification.
+
+| Level | Without user verification |
+| --- | --- |
+| 1 (default) | Discoverable credentials can be found and used. |
+| 2 | The client must supply the credential ID. |
+| 3 | The credential is unavailable, including for exclusion checks. |
+
 ## Credential algorithms
 
 The FIDO applet can create, persist, restore, assert with, and independently
@@ -596,13 +610,15 @@ The files contain unencrypted private keys and applet credential state
 (OpenPGP retains salted PIN verifiers) and are not secure hardware storage.
 See [shared storage](docs/storage.md) for ownership and host integration.
 
-FIDO persistent state uses CBOR schema version 6, PIV version 4, YubiHSM Auth
+FIDO persistent state uses CBOR schema version 7, PIV version 4, YubiHSM Auth
 version 1, Security Domain version 3, and OpenPGP version 1. All device forms
 use those same per-applet records. HID and CCID FIDO routes share one
 authenticator state and identity. Supported older per-applet images are decoded
 by their applet codecs; legacy whole-device files are not imported by the shared
 storage loader. Unsupported or invalid records fail startup; resetting an
 applet to factory state is an explicit administrative action.
+FIDO versions 2–6 load with level 1 protection for existing credentials.
+Older builds cannot load version 7 files.
 
 On worker exit, the still-running supervisor unbinds and removes the old gadget,
 then starts a completely fresh worker incarnation with fresh descriptors. A

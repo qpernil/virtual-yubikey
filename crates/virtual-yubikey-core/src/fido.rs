@@ -52,7 +52,7 @@ const CTAP2_ERR_OTHER: u8 = 0x7f;
 const PIN_RETRIES: u8 = 8;
 pub(crate) const MAX_RESIDENT_CREDENTIALS: usize = 100;
 const MAX_CTAP_MESSAGE_SIZE: u16 = 7609;
-const PERSISTENT_STATE_VERSION: u8 = 6;
+const PERSISTENT_STATE_VERSION: u8 = 7;
 
 const CKR_ARGUMENTS_BAD: u64 = 1;
 const CKR_DEVICE_ERROR: u64 = 2;
@@ -113,6 +113,29 @@ impl fmt::Debug for FidoState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CredProtect {
+    #[default]
+    Optional = 1,
+    OptionalWithId = 2,
+    Required = 3,
+}
+
+impl CredProtect {
+    fn parse(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Optional),
+            2 => Some(Self::OptionalWithId),
+            3 => Some(Self::Required),
+            _ => None,
+        }
+    }
+
+    fn visible(self, verified: bool, listed: bool) -> bool {
+        verified || self == Self::Optional || (listed && self == Self::OptionalWithId)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ResidentCredential {
     rp_id: String,
@@ -125,6 +148,7 @@ struct ResidentCredential {
     public_key_cose: Vec<u8>,
     counter: u32,
     discoverable: bool,
+    protection: CredProtect,
     preview: Option<PreviewCredential>,
 }
 
@@ -386,7 +410,7 @@ impl FidoState {
                 .serialized()
                 .map_err(|_| "cannot serialize persistent credential key")?;
             encoder
-                .map(11)
+                .map(12)
                 .map_err(|_| "cannot encode persistent credential")?
                 .u8(1)
                 .map_err(|_| "cannot encode persistent credential")?
@@ -437,6 +461,10 @@ impl FidoState {
                 .u8(11)
                 .map_err(|_| "cannot encode persistent credential")?
                 .i64(credential.private_key.algorithm().cose_identifier())
+                .map_err(|_| "cannot encode persistent credential")?
+                .u8(12)
+                .map_err(|_| "cannot encode persistent credential")?
+                .u8(credential.protection as u8)
                 .map_err(|_| "cannot encode persistent credential")?;
         }
         encoder
@@ -538,7 +566,10 @@ impl FidoState {
                         .ok_or("indefinite persistent credentials are unsupported")?;
                     let mut decoded = Vec::new();
                     for _ in 0..count {
-                        decoded.push(decode_persistent_credential(&mut decoder)?);
+                        decoded.push(decode_persistent_credential(
+                            &mut decoder,
+                            matches!(version, Some(2..=6)),
+                        )?);
                     }
                     credentials = Some(decoded);
                 }
@@ -600,9 +631,9 @@ impl FidoState {
         if decoder.position() != encoded.len() {
             return Err("persistent FIDO state has trailing data");
         }
-        if !matches!(version, Some(2 | 3 | 4 | 5 | PERSISTENT_STATE_VERSION)) {
+        let Some(version @ 2..=PERSISTENT_STATE_VERSION) = version else {
             return Err("unsupported persistent FIDO state version");
-        }
+        };
         if identifier.as_deref() != Some(expected_identifier.as_slice()) {
             return Err("persistent FIDO state belongs to another device serial");
         }
@@ -626,7 +657,7 @@ impl FidoState {
         let mut state = Self::new(expected_identifier, configuration);
         let pin = pin.ok_or("persistent FIDO state has no PIN field")?;
         state.pin = (!pin.is_empty()).then(|| Zeroizing::new(pin));
-        state.pin_retries = if version == Some(2) {
+        state.pin_retries = if version == 2 {
             PIN_RETRIES
         } else {
             pin_retries.ok_or("persistent FIDO state has no PIN retries")?
@@ -634,7 +665,7 @@ impl FidoState {
         if state.pin_retries > PIN_RETRIES {
             return Err("persistent FIDO state has invalid PIN retries");
         }
-        if matches!(version, Some(4 | 5 | PERSISTENT_STATE_VERSION)) {
+        if version >= 4 {
             let token = persistent_token.ok_or("missing persistent PIN token")?;
             if token.len() != 32 {
                 return Err("invalid persistent PIN token length");
@@ -643,10 +674,10 @@ impl FidoState {
             state.persistent_token_granted =
                 persistent_token_granted.ok_or("missing persistent PIN permission")?;
         }
-        if matches!(version, Some(5 | PERSISTENT_STATE_VERSION)) {
+        if version >= 5 {
             state.attestation = attestation.ok_or("missing FIDO attestation identity")?;
         }
-        if version == Some(PERSISTENT_STATE_VERSION) {
+        if version >= 6 {
             let key = wrapping_key.ok_or("missing U2F wrapping key")?;
             state.u2f_wrapping_key = match key.len() {
                 0 => None,
@@ -665,6 +696,7 @@ impl FidoState {
 
 fn decode_persistent_credential(
     decoder: &mut minicbor::Decoder<'_>,
+    legacy: bool,
 ) -> Result<ResidentCredential, &'static str> {
     let fields = decoder
         .map()
@@ -681,6 +713,7 @@ fn decode_persistent_credential(
     let mut discoverable = None;
     let mut preview_handle = None;
     let mut algorithm = None;
+    let mut protection = None;
     for _ in 0..fields {
         match decoder
             .u8()
@@ -771,6 +804,16 @@ fn decode_persistent_credential(
                         .map_err(|_| "persistent credential has an invalid algorithm")?,
                 )
             }
+            12 if protection.is_none() => {
+                protection = Some(
+                    decoder
+                        .u8()
+                        .ok()
+                        .and_then(CredProtect::parse)
+                        .ok_or("invalid persistent credential protection")?,
+                );
+            }
+            12 => return Err("duplicate credential protection"),
             _ => decoder
                 .skip()
                 .map_err(|_| "persistent credential contains invalid data")?,
@@ -799,6 +842,11 @@ fn decode_persistent_credential(
         public_key_cose,
         counter: counter.ok_or("persistent credential has no counter")?,
         discoverable: discoverable.ok_or("persistent credential has no discoverable flag")?,
+        protection: match protection {
+            Some(policy) => policy,
+            None if legacy => CredProtect::default(),
+            None => return Err("missing credential protection"),
+        },
         preview: (!preview_handle.is_empty()).then_some(PreviewCredential {
             signing_key_handle: preview_handle,
         }),
@@ -814,6 +862,12 @@ fn exchange_inner(state: &mut FidoState, request: &[u8]) -> Result<Vec<u8>, Erro
         state.reset_connection();
     }
     let (&command, payload) = request.split_first().ok_or(CKR_ARGUMENTS_BAD)?;
+    // A continuation is valid only for the immediately preceding assertion
+    // sequence, including its original verification and protection checks.
+    if command != AUTHENTICATOR_GET_NEXT_ASSERTION || !payload.is_empty() {
+        state.assertion_enumeration.clear();
+        state.assertion_client_data_hash.clear();
+    }
     if command != AUTHENTICATOR_CREDENTIAL_MANAGEMENT {
         state.rp_enumeration.clear();
         state.credential_enumeration.clear();
@@ -868,6 +922,7 @@ struct PreviewRequest {
     credential_ids: Vec<Vec<u8>>,
     algorithms: Vec<i64>,
     resident_key: bool,
+    protection: Option<CredProtect>,
     user_presence: Option<bool>,
     preview_requested: bool,
     signing_key_handle: Option<Vec<u8>>,
@@ -1078,9 +1133,10 @@ fn decode_options(
     Ok(())
 }
 
-fn decode_preview_extension(
+fn decode_extensions(
     decoder: &mut minicbor::Decoder<'_>,
     request: &mut PreviewRequest,
+    registration: bool,
 ) -> Result<(), u8> {
     let count = decoder
         .map()
@@ -1088,6 +1144,15 @@ fn decode_preview_extension(
         .ok_or(CTAP2_ERR_INVALID_CBOR)?;
     for _ in 0..count {
         let name = decoder.str().map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
+        if registration && name == "credProtect" {
+            if request.protection.is_some() {
+                return Err(CTAP2_ERR_INVALID_CBOR);
+            }
+            let value = decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
+            request.protection =
+                Some(CredProtect::parse(value).ok_or(CTAP1_ERR_INVALID_PARAMETER)?);
+            continue;
+        }
         if name != "previewSign" {
             decoder.skip().map_err(|_| CTAP2_ERR_INVALID_CBOR)?;
             continue;
@@ -1172,8 +1237,8 @@ fn decode_preview_request(payload: &[u8], assertion: bool) -> Result<PreviewRequ
             }
             4 if !assertion => decode_algorithms(&mut decoder, &mut request)?,
             5 if !assertion => request.credential_ids = decode_allow_list(&mut decoder)?,
-            4 if assertion => decode_preview_extension(&mut decoder, &mut request)?,
-            6 if !assertion => decode_preview_extension(&mut decoder, &mut request)?,
+            4 if assertion => decode_extensions(&mut decoder, &mut request, false)?,
+            6 if !assertion => decode_extensions(&mut decoder, &mut request, true)?,
             5 if assertion => decode_options(&mut decoder, &mut request)?,
             7 if !assertion => decode_options(&mut decoder, &mut request)?,
             6 if assertion && request.pin_uv_auth.is_none() => {
@@ -1438,7 +1503,7 @@ fn credential_management_credential_response(
     encoder
         .u8(10)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .u8(3)
+        .u8(credential.protection as u8)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .u8(12)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
@@ -1763,11 +1828,17 @@ fn encode_rsa(algorithm: i64, modulus: &[u8], exponent: &[u8]) -> Result<Vec<u8>
     Ok(encoded)
 }
 
+#[derive(Default)]
+struct RegistrationExtensions<'a> {
+    protection: Option<CredProtect>,
+    preview: Option<&'a [u8]>,
+}
+
 fn authenticator_data(
     rp_id: &str,
     credential_id: &[u8],
     public_key_cose: &[u8],
-    extension_output: Option<&[u8]>,
+    extensions: RegistrationExtensions<'_>,
     counter: u32,
     user_verified: bool,
 ) -> Result<Vec<u8>, Error> {
@@ -1776,7 +1847,9 @@ fn authenticator_data(
     if user_verified {
         flags |= 0x04;
     }
-    if extension_output.is_some() {
+    let count =
+        u64::from(extensions.protection.is_some()) + u64::from(extensions.preview.is_some());
+    if count > 0 {
         flags |= 0x80;
     }
     data.push(flags);
@@ -1789,16 +1862,20 @@ fn authenticator_data(
     );
     data.extend_from_slice(credential_id);
     data.extend_from_slice(public_key_cose);
-    if let Some(extension_output) = extension_output {
-        let mut extensions = Vec::new();
-        let mut encoder = Encoder::new(&mut extensions);
-        encoder
-            .map(1)
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-            .str("previewSign")
-            .map_err(|_| Error::from(CKR_DEVICE_ERROR))?;
-        encoder.writer_mut().extend_from_slice(extension_output);
-        data.extend_from_slice(&extensions);
+    if count > 0 {
+        let mut encoder = Encoder::new(&mut data);
+        encoder.map(count).map_err(|_| Error)?;
+        if let Some(policy) = extensions.protection {
+            encoder
+                .str("credProtect")
+                .map_err(|_| Error)?
+                .u8(policy as u8)
+                .map_err(|_| Error)?;
+        }
+        if let Some(preview) = extensions.preview {
+            encoder.str("previewSign").map_err(|_| Error)?;
+            encoder.writer_mut().extend_from_slice(preview);
+        }
     }
     Ok(data)
 }
@@ -1837,7 +1914,9 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
     let rp_id = request.rp_id.ok_or(CKR_DEVICE_ERROR)?;
     if request.credential_ids.iter().any(|credential_id| {
         state.credentials.iter().any(|credential| {
-            credential.credential_id == *credential_id && credential.rp_id == rp_id
+            credential.credential_id == *credential_id
+                && credential.rp_id == rp_id
+                && credential.protection.visible(user_verified, true)
         }) || u2f::unwrap(state, credential_id, &sha256(rp_id.as_bytes())).is_some()
     }) {
         return Ok(vec![CTAP2_ERR_CREDENTIAL_EXCLUDED]);
@@ -1895,7 +1974,10 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
             &rp_id,
             &signing_key_handle,
             &seed,
-            Some(&policy_output),
+            RegistrationExtensions {
+                preview: Some(&policy_output),
+                ..Default::default()
+            },
             0,
             user_verified,
         )?;
@@ -1927,7 +2009,10 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         &rp_id,
         &credential_id,
         &parent_cose,
-        extension_output.as_deref(),
+        RegistrationExtensions {
+            preview: extension_output.as_deref(),
+            protection: request.protection,
+        },
         0,
         user_verified,
     )?;
@@ -1974,6 +2059,7 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         public_key_cose: parent_cose,
         counter: 0,
         discoverable,
+        protection: request.protection.unwrap_or_default(),
         preview,
     });
     state.persistent_change = true;
@@ -2016,6 +2102,9 @@ fn authenticator_get_assertion(state: &mut FidoState, payload: &[u8]) -> Result<
         .enumerate()
         .filter(|(_, credential)| {
             credential.rp_id == rp_id
+                && credential
+                    .protection
+                    .visible(user_verified, !request.credential_ids.is_empty())
                 && if request.credential_ids.is_empty() {
                     credential.discoverable
                 } else {
@@ -2108,9 +2197,11 @@ fn authenticator_get_assertion(state: &mut FidoState, payload: &[u8]) -> Result<
     } else {
         None
     };
-    state.assertion_enumeration = candidates;
-    state.assertion_enumeration_offset = 1;
-    state.assertion_client_data_hash = client_data_hash.to_vec();
+    if total.is_some() {
+        state.assertion_enumeration = candidates;
+        state.assertion_enumeration_offset = 1;
+        state.assertion_client_data_hash = client_data_hash.to_vec();
+    }
     state.assertion_user_verified = user_verified;
     state.assertion_user_present = request.user_presence.unwrap_or(true);
     standard_assertion_response(state, index, client_data_hash, total)
@@ -2230,7 +2321,9 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .u8(2)
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
-        .array(1)
+        .array(2)
+        .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
+        .str("credProtect")
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
         .str("previewSign")
         .map_err(|_| Error::from(CKR_DEVICE_ERROR))?
@@ -2829,6 +2922,8 @@ fn pin_hash_matches(protocol: u8, shared: &[u8], encrypted: &[u8], pin: &[u8]) -
 
 #[cfg(test)]
 mod tests {
+    mod policy;
+
     #[test]
     fn request_decoders_handle_each_cbor_leading_byte_and_truncation() {
         for head in 0..=255 {
@@ -4110,11 +4205,21 @@ mod tests {
     }
 
     fn make_credential_request(rp_id: &str, marker: u8, algorithms: &[i64]) -> Vec<u8> {
+        registration_request(rp_id, marker, algorithms, None, None)
+    }
+
+    fn registration_request(
+        rp_id: &str,
+        marker: u8,
+        algorithms: &[i64],
+        exclude: Option<&[u8]>,
+        protection: Option<u8>,
+    ) -> Vec<u8> {
         let client_data_hash = [marker; 32];
         let mut request = vec![AUTHENTICATOR_MAKE_CREDENTIAL];
         let mut encoder = Encoder::new(&mut request);
         encoder
-            .map(7)
+            .map(7 + u64::from(exclude.is_some()) + u64::from(protection.is_some()))
             .unwrap()
             .u8(1)
             .unwrap()
@@ -4163,6 +4268,34 @@ mod tests {
                 .str("type")
                 .unwrap()
                 .str("public-key")
+                .unwrap();
+        }
+        if let Some(id) = exclude {
+            encoder
+                .u8(5)
+                .unwrap()
+                .array(1)
+                .unwrap()
+                .map(2)
+                .unwrap()
+                .str("id")
+                .unwrap()
+                .bytes(id)
+                .unwrap()
+                .str("type")
+                .unwrap()
+                .str("public-key")
+                .unwrap();
+        }
+        if let Some(level) = protection {
+            encoder
+                .u8(6)
+                .unwrap()
+                .map(1)
+                .unwrap()
+                .str("credProtect")
+                .unwrap()
+                .u8(level)
                 .unwrap();
         }
         encoder
@@ -4807,6 +4940,7 @@ mod tests {
             .unwrap(),
             counter: 0,
             discoverable: true,
+            protection: CredProtect::default(),
             preview: preview_handle
                 .map(|signing_key_handle| PreviewCredential { signing_key_handle }),
         }

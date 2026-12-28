@@ -14,7 +14,7 @@ For serial `12345678`, every host uses these files in its selected directory:
 
 | File | Durable state |
 | --- | --- |
-| `fido-12345678.cbor` | CTAP2 credentials, U2F wrapping key and global counter, PIN state, retry policy and attestation identity |
+| `fido-12345678.cbor` | CTAP2 credentials and protection levels, U2F wrapping key and global counter, PIN state, retry policy and attestation identity |
 | `piv-12345678.cbor` | Keys, objects, PIN/PUK policy and attestation identity |
 | `openpgp-12345678.cbor` | Keys, certificates, PIN verifiers, counters, metadata and lifecycle |
 | `oath-12345678.cbor` | Credentials, application ID/access key, HOTP counters and increasing TOTP challenges |
