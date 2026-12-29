@@ -1,4 +1,5 @@
 //! OpenPGP card 3.4.1: persistent credentials and keys, connection-scoped authorization.
+use crate::presence::PresenceClient;
 use crate::{CommandApdu, PresenceAuthorization, ResponseApdu, UserPresencePolicy};
 use software_key_core::{
     digest::HashAlgorithm,
@@ -6,6 +7,7 @@ use software_key_core::{
     software_signing::{EcCurve, EdwardsCurve, KeyKind, SoftwarePublicKey, SoftwareSigningKey},
 };
 use std::collections::BTreeMap;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 pub const OPENPGP_AID: [u8; 6] = yubikey_apdu::openpgp::AID;
@@ -212,13 +214,47 @@ fn kind(alg: Algorithm) -> Result<KeyKind> {
         Algorithm::X25519 => return Err(0x6a80),
     })
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum Uif {
+    #[default]
+    Off = 0,
+    On = 1,
+    Fixed = 2,
+    Cached = 3,
+    CachedFixed = 4,
+}
+impl Uif {
+    fn decode(value: u8, firmware: [u8; 3]) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::On),
+            2 => Some(Self::Fixed),
+            3 if firmware >= [5, 2, 1] => Some(Self::Cached),
+            4 if firmware >= [5, 2, 1] => Some(Self::CachedFixed),
+            _ => None,
+        }
+    }
+
+    fn presence(self) -> Option<UserPresencePolicy> {
+        match self {
+            Self::Off => None,
+            Self::On | Self::Fixed => Some(UserPresencePolicy::Always),
+            Self::Cached | Self::CachedFixed => {
+                Some(UserPresencePolicy::Cached(Duration::from_secs(15)))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
     attributes: Vec<u8>,
     key: Option<Key>,
     status: u8,
     certificate: Vec<u8>,
-    uif: u8,
+    uif: Uif,
+    presence: PresenceClient,
 }
 impl Slot {
     fn new() -> Self {
@@ -227,7 +263,8 @@ impl Slot {
             key: None,
             status: 0,
             certificate: Vec::new(),
-            uif: 0,
+            uif: Uif::Off,
+            presence: PresenceClient::default(),
         }
     }
 }
@@ -282,6 +319,9 @@ impl OpenPgp {
     }
     pub(crate) fn reset_connection(&mut self) {
         self.authorized = [false; 3];
+        for slot in &mut self.slots {
+            slot.presence = PresenceClient::default();
+        }
         self.occurrence = 0;
         self.auth_key = 2;
         self.decipher_key = 1;
@@ -465,7 +505,7 @@ impl OpenPgp {
             }
             0xc7..=0xcc => Ok(self.objects.get(&tag).cloned().unwrap_or(vec![0; 20])),
             0xce..=0xd0 => Ok(self.objects.get(&tag).cloned().unwrap_or(vec![0; 4])),
-            0xd6..=0xd8 => Ok(vec![self.slots[usize::from(tag - 0xd6)].uif, 0x20]),
+            0xd6..=0xd8 => Ok(vec![self.slots[usize::from(tag - 0xd6)].uif as u8, 0x20]),
             0xde => Ok((0..3)
                 .flat_map(|i| [i as u8 + 1, self.slots[i].status])
                 .collect()),
@@ -506,10 +546,11 @@ impl OpenPgp {
                 let i = usize::from(tag - 0xc1);
                 let (_, attributes) = parse_attributes(data, i)?;
                 if self.slots[i].attributes != attributes {
-                    self.slots[i].attributes = attributes;
-                    self.slots[i].key = None;
-                    self.slots[i].status = 0;
-                    self.slots[i].certificate.clear();
+                    // Changing the algorithm deletes the key and releases a fixed UIF.
+                    self.slots[i] = Slot {
+                        attributes,
+                        ..Slot::new()
+                    };
                     if i == 0 {
                         self.counter = 0;
                     }
@@ -529,13 +570,17 @@ impl OpenPgp {
             }
             0xd6..=0xd8 => {
                 let slot = &mut self.slots[usize::from(tag - 0xd6)];
-                if data.len() != 2 || data[0] > 2 || data[1] != 0x20 {
+                let &[value, 0x20] = data else {
                     return Err(0x6a80);
+                };
+                let uif = Uif::decode(value, self.firmware).ok_or(0x6a80u16)?;
+                if slot.uif != uif {
+                    if matches!(slot.uif, Uif::Fixed | Uif::CachedFixed) {
+                        return Err(0x6985);
+                    }
+                    slot.uif = uif;
+                    slot.presence = PresenceClient::default();
                 }
-                if slot.uif == 2 && data[0] != 2 {
-                    return Err(0x6985);
-                }
-                slot.uif = data[0];
             }
             0x7f21 => self.slots[2 - self.occurrence].certificate = data.to_vec(),
             0xc7..=0xcc => {
@@ -576,6 +621,7 @@ impl OpenPgp {
             self.required(2)?;
             let key = Key::generate(algorithm(&self.slots[i].attributes, i)?)?;
             self.slots[i].key = Some(key);
+            self.slots[i].presence = PresenceClient::default();
             self.slots[i].status = 1;
             self.slots[i].certificate.clear();
             if i == 0 {
@@ -642,6 +688,7 @@ impl OpenPgp {
             key
         };
         self.slots[i].key = Some(key);
+        self.slots[i].presence = PresenceClient::default();
         self.slots[i].status = 2;
         self.slots[i].certificate.clear();
         if i == 0 {
@@ -662,10 +709,14 @@ impl OpenPgp {
             _ => return Err(CryptoError::Status(0x6a86)),
         };
         self.required(if i == 0 && sign { 0 } else { 1 })?;
-        let slot = &self.slots[i];
+        let slot = &mut self.slots[i];
         let key = slot.key.as_ref().ok_or(CryptoError::Status(0x6a88))?;
-        if slot.uif != 0 && presence != PresenceAuthorization::Granted {
-            return Err(CryptoError::Touch);
+        let policy = slot.uif.presence();
+        if let Some(policy) = policy
+            && presence == PresenceAuthorization::Absent
+            && !slot.presence.authorize(policy, presence)
+        {
+            return Err(CryptoError::Touch(policy));
         }
         let alg = algorithm(&slot.attributes, i)?;
         let result = if sign {
@@ -714,6 +765,12 @@ impl OpenPgp {
                 _ => return Err(CryptoError::Status(0x6a80)),
             }
         };
+        // Failed operations never seed the cache. A cache hit does not extend it.
+        if let Some(policy) = policy
+            && presence == PresenceAuthorization::Granted
+        {
+            slot.presence.authorize(policy, presence);
+        }
         if c.ins == 0x2a && sign {
             self.counter = (self.counter + 1).min(0xffffff);
             self.persistent_change = true;
@@ -809,8 +866,8 @@ impl OpenPgp {
             match self.crypto(c, presence) {
                 Ok(data) => Ok(data),
                 Err(CryptoError::Status(sw)) => Err(sw),
-                Err(CryptoError::Touch) => {
-                    return Exchange::PresenceRequired(UserPresencePolicy::Always);
+                Err(CryptoError::Touch(policy)) => {
+                    return Exchange::PresenceRequired(policy);
                 }
             }
         } else {
@@ -824,7 +881,7 @@ impl OpenPgp {
 }
 enum CryptoError {
     Status(u16),
-    Touch,
+    Touch(UserPresencePolicy),
 }
 impl From<u16> for CryptoError {
     fn from(value: u16) -> Self {
@@ -961,7 +1018,7 @@ impl OpenPgp {
                     .bytes(&slot.attributes)?
                     .u8(slot.status)?
                     .bytes(&slot.certificate)?
-                    .u8(slot.uif)?;
+                    .u8(slot.uif as u8)?;
                 if let Some(key) = &slot.key {
                     let bytes = key.serialized().map_err(|_| "encode OpenPGP state")?;
                     e.bytes(&bytes)?;
@@ -1015,10 +1072,10 @@ impl OpenPgp {
                 .bytes()
                 .map_err(|_| "invalid OpenPGP certificate")?
                 .to_vec();
-            slot.uif = d.u8().map_err(|_| "invalid OpenPGP UIF")?;
+            slot.uif = Uif::decode(d.u8().map_err(|_| "invalid OpenPGP UIF")?, firmware)
+                .ok_or("invalid OpenPGP UIF")?;
             let bytes = Zeroizing::new(d.bytes().map_err(|_| "invalid OpenPGP key")?.to_vec());
             if slot.status > 2
-                || slot.uif > 2
                 || slot.certificate.len() > MAX_OBJECT
                 || (slot.status == 0) != bytes.is_empty()
             {
@@ -1151,6 +1208,140 @@ mod tests {
     fn admin(state: &mut OpenPgp) {
         assert_eq!(send(state, 0x20, 0, 0x83, b"12345678").status, 0x9000);
     }
+    #[test]
+    fn language_uses_standard_tag_directly_and_inside_cardholder_data() {
+        let mut state = OpenPgp::new(42, [5, 8, 0]);
+        assert_eq!(send(&mut state, PUT_DATA, 0x5f, 0x2d, b"de").status, 0x6982);
+        admin(&mut state);
+        assert_eq!(send(&mut state, PUT_DATA, 0x5f, 0x2d, b"de").status, 0x9000);
+        assert_eq!(send(&mut state, PUT_DATA, 0xef, 0x2d, b"en").status, 0x6a80);
+        let mut restored =
+            OpenPgp::from_persistent_state(42, [5, 8, 0], &state.persistent_state().unwrap())
+                .unwrap();
+        assert_eq!(send(&mut restored, GET_DATA, 0x5f, 0x2d, &[]).data, b"de");
+        let cardholder = send(&mut restored, GET_DATA, 0, 0x65, &[]).data;
+        let fields = parse_tlvs(&cardholder).unwrap();
+        assert_eq!(fields[0].0, 0x65);
+        assert!(
+            parse_tlvs(fields[0].1)
+                .unwrap()
+                .contains(&(0x5f2d, b"de".as_slice()))
+        );
+    }
+
+    #[test]
+    fn cached_touch_is_slot_local_and_never_replaces_pin_verification() {
+        let mut state = OpenPgp::new(42, [5, 8, 0]);
+        admin(&mut state);
+        let attr = supported_attributes(0)
+            .into_iter()
+            .find(|a| a[0] != 1)
+            .unwrap();
+        for (i, crt) in [(0, 0xb6), (2, 0xa4)] {
+            assert_eq!(state.put(0xc1 + i, &attr), Ok(vec![]));
+            assert_eq!(
+                send(&mut state, GENERATE, 0x80, 0, &[crt, 0]).status,
+                0x9000
+            );
+            assert_eq!(state.put(0xd6 + i, &[3, 0x20]), Ok(vec![]));
+        }
+        let sign = CommandApdu {
+            cla: 0,
+            ins: PSO,
+            p1: 0x9e,
+            p2: 0x9a,
+            data: &[0x41; 32],
+            le: None,
+            extended: false,
+        };
+        let auth = CommandApdu {
+            ins: AUTHENTICATE,
+            p1: 0,
+            p2: 0,
+            ..sign
+        };
+        let needs_touch = |state: &mut OpenPgp, cmd: &CommandApdu<'_>| {
+            assert!(matches!(state.exchange(cmd, PresenceAuthorization::Absent),
+                Exchange::PresenceRequired(UserPresencePolicy::Cached(d)) if d == Duration::from_secs(15)));
+        };
+        let verify = |state: &mut OpenPgp, reference| {
+            assert_eq!(send(state, VERIFY, 0, reference, b"123456").status, 0x9000)
+        };
+        verify(&mut state, 0x81);
+        needs_touch(&mut state, &sign);
+        // A touch on a malformed command must not authorize the next operation.
+        assert_eq!(
+            send(&mut state, PSO, sign.p1, sign.p2, &[0; 65]).status,
+            0x6a80
+        );
+        needs_touch(&mut state, &sign);
+        assert_eq!(
+            send(&mut state, PSO, sign.p1, sign.p2, sign.data).status,
+            0x9000
+        );
+        assert!(
+            matches!(state.exchange(&sign, PresenceAuthorization::Absent), Exchange::Complete(r) if r.status == 0x6982)
+        );
+        verify(&mut state, 0x81);
+        assert!(
+            matches!(state.exchange(&sign, PresenceAuthorization::Absent), Exchange::Complete(r) if r.status == 0x9000)
+        );
+        assert_eq!(state.counter, 2);
+        verify(&mut state, 0x82);
+        needs_touch(&mut state, &auth);
+        let mut restored =
+            OpenPgp::from_persistent_state(42, [5, 8, 0], &state.persistent_state().unwrap())
+                .unwrap();
+        verify(&mut restored, 0x81);
+        needs_touch(&mut restored, &sign);
+        assert_eq!(
+            send(&mut state, GENERATE, 0x80, 0, &[0xb6, 0]).status,
+            0x9000
+        );
+        verify(&mut state, 0x81);
+        needs_touch(&mut state, &sign);
+        assert_eq!(
+            send(&mut state, PSO, sign.p1, sign.p2, sign.data).status,
+            0x9000
+        );
+        state.reset_connection();
+        verify(&mut state, 0x81);
+        needs_touch(&mut state, &sign);
+    }
+
+    #[test]
+    fn fixed_policies_survive_restore_and_equivalent_attributes_until_deletion() {
+        let mut old = OpenPgp::new(42, [5, 2, 0]);
+        admin(&mut old);
+        for value in [3, 4] {
+            assert_eq!(old.put(0xd6, &[value, 0x20]), Err(0x6a80));
+        }
+        for fixed in [2, 4] {
+            let mut state = OpenPgp::new(42, [5, 2, 1]);
+            admin(&mut state);
+            for tag in 0xd6..=0xd8 {
+                for bad in [&[5, 0x20][..], &[3, 0], &[3]] {
+                    assert_eq!(state.put(tag, bad), Err(0x6a80));
+                }
+                state.put(tag, &[fixed, 0x20]).unwrap();
+            }
+            let image = state.persistent_state().unwrap();
+            if fixed == 4 {
+                assert!(OpenPgp::from_persistent_state(42, [5, 2, 0], &image).is_err());
+            }
+            let mut state = OpenPgp::from_persistent_state(42, [5, 2, 1], &image).unwrap();
+            admin(&mut state);
+            for (tag, attributes) in (0xd6..=0xd8).zip(0xc1..=0xc3) {
+                state.put(attributes, &rsa_attributes(2048)).unwrap();
+                assert_eq!(state.get(tag).unwrap(), [fixed, 0x20]);
+                assert_eq!(state.put(tag, &[3, 0x20]), Err(0x6985));
+                state.put(attributes, &rsa_attributes(4096)).unwrap();
+                assert_eq!(state.get(tag).unwrap(), [0, 0x20]);
+                state.put(tag, &[1, 0x20]).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn passwords_retries_unblock_and_lifecycle_survive_persistence_without_authorization() {
         let mut state = OpenPgp::new(12345678, [5, 8, 0]);

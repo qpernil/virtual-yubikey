@@ -49,6 +49,14 @@ signature), optional touch policy, fingerprint and generation-time metadata.
 Private-use data objects enforce their documented user/admin access conditions.
 PINs, resetting codes and private keys cannot be read through GET DATA.
 
+The language preference uses tag `5F2D` for both direct access and the
+cardholder template (`65`). After PW3 verification, `00 DA 5F 2D 02 64 65`
+stores `de` and `00 CA 5F 2D 00` returns `64 65 90 00`.
+[YubiKit 5.9.2](https://github.com/Yubico/yubikey-manager/blob/5.9.2/yubikit/openpgp.py)
+uses `EF2D` in `DO.LANGUAGE`, which also affects its template parser.
+Use the [OpenPGP card specification](https://gnupg.org/ftp/specs/OpenPGP-smart-card-application-3.4.pdf#page=27)
+tag directly with that client version.
+
 ## Authentication and reset
 
 Factory PW1 is `123456`, factory PW3 is `12345678`. PW1 has two independent
@@ -70,9 +78,24 @@ resetting code has its own durable attempt counter. TERMINATE requires PW3
 verification or a blocked PW3; ACTIVATE after termination restores factory
 OpenPGP state and removes its keys and data. Other applets remain intact.
 
-UIF values `1` and `2` request physical presence through the shared transport
-presence service; value `2` cannot be disabled except by factory reset. Embedded
-clients without a presence source reject operations requiring touch.
+### Touch policies
+
+The signature, decipher and authentication slots use UIF objects `D6`–`D8`.
+Each stores a policy byte followed by the button indicator `20`. Off (`0`)
+requires no touch. On (`1`) and Fixed (`2`) require a fresh touch for every
+private operation. Firmware profiles from 5.2.1 also support Cached (`3`)
+and Cached-Fixed (`4`). See [Yubico touch policies](https://docs.yubico.com/software/yubikey/tools/ykman/OpenPGP_Commands.html).
+
+The emulator caches a successful touch for 15 seconds in that slot only.
+Cache hits do not extend the interval or satisfy a PIN requirement. Changing
+the policy, generating or importing a key, resetting the connection or
+restoring saved state clears the cached grant. Clients without a presence
+source cannot grant a required touch.
+
+Fixed policies cannot be changed while the key remains. Deleting the key
+by changing its algorithm attributes resets the slot policy to Off.
+Equivalent attributes preserve the key and policy. OpenPGP factory reset
+also clears the policies.
 
 ## Storage and compatibility
 
@@ -98,7 +121,8 @@ are not implemented.
 
 The core tests cover PIN recovery and lifecycle, key persistence, RSA import at all nine sizes from 2048 through 4096 in 256-bit steps,
 signing, authentication and decipher, every advertised EC signing and key-agreement algorithm,
-Ed25519, X25519, one-signature authorization, certificates and permanent touch.
+Ed25519, X25519, one-signature authorization, certificates, language preferences,
+fixed policies and touch caching.
 USB CCID and the embedded provider client independently verify a P-256 signature.
 Live USB CCID qualification includes successful `gpg --card-status` and
 `gpg-card list` discovery. Provisioning and private operations with public tools
