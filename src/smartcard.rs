@@ -47,6 +47,11 @@ impl Card {
     }
 
     #[cfg(unix)]
+    pub(crate) fn take_management_reboot(&mut self) -> bool {
+        self.device.take_management_reboot()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn take_persistent_applets(
         &mut self,
     ) -> Vec<virtual_yubikey_core::storage::PersistentApplet> {

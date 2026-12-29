@@ -5,7 +5,7 @@ Hostnames and device/account identifiers below are illustrative; replace them wi
 [![CI](https://github.com/qpernil/virtual-yubikey/actions/workflows/ci.yml/badge.svg)](https://github.com/qpernil/virtual-yubikey/actions/workflows/ci.yml)
 
 `virtual-yubikey` is an unprivileged device worker that makes a Raspberry Pi
-enumerate as a composite FIDO HID and CCID, YubiKey-compatible test device.
+enumerate as a YubiKey-compatible test device with FIDO HID and CCID by default.
 FIDO/CTAP is available through both HID and the FIDO2 CCID applet; CCID also
 exposes YubiKey Management, PIV, OpenPGP, YubiHSM Auth, and the Issuer Security Domain.
 It is a software test double, not a security device:
@@ -18,7 +18,7 @@ belong to the separate
 project. This repository owns only its independent protocol implementation,
 state, worker-owned USB personality, and declarative launch profile.
 
-The current build exposes FIDO HID and USB CCID interfaces. Its logical device lives in
+The logical device lives in
 the transport-neutral `virtual-yubikey-core` workspace crate, which implements
 YubiKey Management, PIV, OpenPGP, YubiHSM Auth, Issuer Security Domain, U2F, and CTAP 2.1
 behavior including GlobalPlatform secure messaging, PIN authorization,
@@ -28,7 +28,7 @@ credential management, resident credentials, and `previewSign`.
 
 | Layer | Behavior |
 | --- | --- |
-| USB identity | Full-speed (12 Mbit/s) `1050:0406`, manufacturer `Yubico`, product `YubiKey Gadget FIDO+CCID`, `bcdDevice` `0x0580`, no USB serial string |
+| Default USB identity | Full-speed (12 Mbit/s) `1050:0406`, manufacturer `Yubico`, product `YubiKey Gadget FIDO+CCID`, `bcdDevice` `0x0580`, no USB serial string |
 | FIDO HID transport | FIDO Alliance HID report descriptor, 64-byte reports, CTAPHID 2, INIT, PING, MSG (U2F), CBOR and CANCEL |
 | CCID transport | Class `0x0b`, T=1, one slot with configurable touch-eject, bulk OUT/IN and interrupt IN; routes Management, PIV, OpenPGP, OATH, YubiHSM Auth, Issuer SD, and FIDO2 APDUs |
 | Management | AID `A000000527471117`, firmware 5.8.0, identity, independent USB and NFC application settings, timeouts, device flags and configuration lock; see [Management](docs/management.md) |
@@ -52,7 +52,12 @@ compatibility gaps are documented in the linked applet guides.
 
 ### USB identity
 
-The development profile uses the USB VID/PID and naming pattern of a YubiKey 5
+The [enabled USB applications](docs/management.md#usb-re-enumeration)
+select FIDO+CCID (`1050:0406`), FIDO only (`1050:0402`), or CCID only
+(`1050:0404`). A Management reboot replaces the USB attachment after the
+reply. If all applications are disabled, CCID remains available for recovery.
+
+The default development profile uses the USB VID/PID and naming pattern of a YubiKey 5
 for host-tool compatibility. The manufacturer and product strings produce the
 PC/SC reader name `Yubico YubiKey Gadget FIDO+CCID`. Its `Yubico YubiKey` prefix
 lets public tools identify the USB connection. `Gadget` distinguishes
@@ -337,9 +342,10 @@ Client PIN protocols 1 and 2 enforce an eight-attempt persistent retry counter.
 Three consecutive wrong PINs require a device power cycle; reaching zero blocks
 PIN authentication even after restart. Successful PIN verification restores eight
 attempts. Invalid change-PIN MACs are rejected without consuming a PIN attempt.
-Transport resets and CTAPHID INIT do not clear the temporary block; restarting
-the worker or reinserting the gadget starts a new power cycle. PIN-counter
-changes are persisted before the HID response and cannot be undone by CANCEL.
+Transport resets, Management reboots and CTAPHID INIT preserve the temporary
+block. Restarting the worker or using KEY3 to reinsert the gadget starts a new
+power cycle. PIN-counter changes are persisted before the HID response and
+cannot be undone by CANCEL.
 These retry and error-code rules follow
 [CTAP ClientPIN](https://fidoalliance.org/specs/fido-v2.3-rd-20251023/fido-client-to-authenticator-protocol-v2.3-rd-20251023.html#authenticatorClientPIN).
 

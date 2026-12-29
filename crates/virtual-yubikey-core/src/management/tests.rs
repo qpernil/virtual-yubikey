@@ -160,6 +160,31 @@ fn profiles_can_install_either_protocol_without_the_other() {
     }
 }
 #[test]
+fn usb_layout_tracks_each_application_and_always_keeps_management() {
+    let management = Management::new(DeviceProfile::yubikey_5_8_ccid(42));
+    for fido in [
+        0,
+        CAPABILITY_U2F,
+        CAPABILITY_FIDO2,
+        CAPABILITY_U2F | CAPABILITY_FIDO2,
+    ] {
+        for card in [
+            0,
+            CAPABILITY_PIV,
+            CAPABILITY_HSMAUTH,
+            CAPABILITY_OPENPGP,
+            crate::CAPABILITY_OATH,
+        ] {
+            set_mask(&management, fido | card);
+            assert_eq!(
+                management.usb_interface_groups(),
+                Ok((fido != 0, card != 0 || fido == 0))
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_tlvs_and_unsupported_settings_are_atomic() {
     let management = Management::new(DeviceProfile::yubikey_5_8_ccid(42));
     let original = management.persistent_state().unwrap();

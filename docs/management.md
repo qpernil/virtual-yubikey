@@ -25,7 +25,8 @@ The worker's HID and CCID transports share one Management state. A write through
 either transport affects both. OpenPGP, PIV and YubiHSM Auth capability bits also
 govern their CCID application availability. Management and the configured Issuer
 Security Domain remain administrative access paths. The CCID capability (`0004`)
-is not a writable application bit. Unsupported capability bits are masked out.
+is a fixed protocol bit. The enabled applications determine whether the
+worker publishes a CCID interface. Unsupported capability bits are masked out.
 
 Disabling an application preserves its credentials, wrapping keys, certificates
 and counters. Re-enabling restores access to that state. USB capability changes
@@ -50,7 +51,7 @@ and lock status. Other pages are rejected. The writable fields are listed below.
 | `03` | Two-byte big-endian mask | Replace enabled USB applications |
 | `0A` | 16-byte code | Set the configuration lock; all-zero code removes it |
 | `0B` | 16-byte code | Authorize this transaction with the existing lock code |
-| `0C` | Empty | Accept the client's reboot hint and invalidate connection authorization |
+| `0C` | Empty | Invalidate authorization and request USB re-enumeration after the reply |
 | `06` | Two-byte big-endian seconds | CCID auto-eject timeout, default 0 (disabled) |
 | `07` | One byte, seconds | OTP challenge-response timeout, default 15 |
 | `08` | One byte | USB remote wakeup (`40`) and touch-eject (`80`), default 0 |
@@ -95,8 +96,8 @@ The default profile identifies as a YubiKey 5 NFC in YubiKit 5.9.2.
 Tag `0D` reports the installed application bits without the USB CCID bit.
 Unsupported bits in tag `0E` are masked out. The restriction flag is
 independent of the enabled mask and survives CCID power commands, applet
-selection, suspend and resume. A new USB generation or a newly loaded
-device starts unrestricted. A client reboot hint alone does not clear it.
+selection, suspend, resume and Management reboot. KEY3 reinsertion or
+loading the device from storage clears the restriction.
 
 ```sh
 ykman --device 12345678 config nfc --list
@@ -138,17 +139,40 @@ preserve existing applet images. USB and embedded hosts force configuration
 writes to durable storage before returning success, including in batched mode.
 Configuration writes do not rewrite credential files.
 
-Settings apply immediately to subsequent requests. The USB worker retains its
-supervisor-published HID/CCID personality rather than disconnecting or changing
-interface descriptors. The reboot hint clears connection authorization but does
-not physically detach the device or open a new FIDO authenticator-reset window.
-Management remains reachable when both FIDO protocols are disabled.
+## USB re-enumeration
+
+Settings apply immediately to subsequent commands. The worker derives its
+USB descriptors from the current enabled mask at startup, on KEY3 reinsertion
+and after an accepted Management reboot (`0C 00`) over CCID or FIDO HID.
+A write without that tag keeps the live descriptors until the next attachment.
+Embedded devices have no USB generation to replace.
+
+| Enabled USB applications | PID | Interfaces |
+| --- | --- | --- |
+| At least one FIDO and one smart-card application | `0406` | FIDO HID 0, CCID 1 |
+| U2F or FIDO2 only, or both | `0402` | FIDO HID 0 |
+| OATH, PIV, OpenPGP or YubiHSM Auth with neither FIDO protocol | `0404` | CCID 0 |
+| All applications disabled | `0404` | CCID 0 for Management recovery |
+
+The worker persists changes and finishes the originating IN transfer before
+requesting replacement, even when the new mask removes that interface.
+A reboot with no settings change also requests a fresh generation. Rejected
+writes and cancelled replies do not trigger a detach. If the reply is lost,
+the committed settings can still take effect at the next insertion.
+
+The supervisor unbinds, quiesces the old endpoints and supplies fresh ones
+to the same worker. It waits for at least 250 ms of detachment before rebinding.
+Clients must reopen the device using its Management serial. The replacement
+clears connection state and preserves the temporary FIDO PIN block, original
+authenticator-reset deadline and NFC restriction. KEY3 reinsertion starts a
+new power cycle.
 
 ## Verification
 
-The process harness exercises HID and CCID readback, NFC restriction across
-reinsertion, persistent settings across restart, manual and automatic card
-ejection and applet touch priority. YubiKey Manager 5.9.2 with an in-memory
+The process harness exercises all three USB layouts, reboot-only writes,
+rejected replacements, Management recovery, HID and CCID readback, NFC
+restriction across software reboot and reinsertion, persistent settings
+across restart, manual and automatic card ejection and applet touch priority. YubiKey Manager 5.9.2 with an in-memory
 smart-card connection identified the model as YubiKey 5 NFC, accepted all
 three USB settings, and listed, disabled and re-enabled PIV over NFC while
 USB PIV stayed enabled. After `config nfc --restrict`, `info` reported NFC

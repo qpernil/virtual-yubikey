@@ -49,6 +49,7 @@ pub(crate) struct Device {
     profile: DeviceProfile,
     management: Management,
     management_changed: bool,
+    management_reboot: bool,
     next_channel: u32,
     channels: HashSet<u32>,
     transaction: Option<Transaction>,
@@ -65,10 +66,15 @@ impl Device {
             profile,
             management,
             management_changed: false,
+            management_reboot: false,
             next_channel: 1,
             channels: HashSet::new(),
             transaction: None,
         }
+    }
+
+    pub(crate) fn take_management_reboot(&mut self) -> bool {
+        std::mem::take(&mut self.management_reboot)
     }
 
     pub(crate) fn take_management_change(&mut self) -> bool {
@@ -220,8 +226,9 @@ impl Device {
                 }
             }
             CMD_YUBIKEY_READ_CONFIG => encode_message(channel, CMD_ERROR, &[ERR_INVALID_LEN]),
-            CMD_YUBIKEY_WRITE_CONFIG => match self.management.write_config(payload) {
-                Ok(()) => {
+            CMD_YUBIKEY_WRITE_CONFIG => match self.management.write_config_with_reboot(payload) {
+                Ok(reboot) => {
+                    self.management_reboot = reboot;
                     self.management_changed = true;
                     encode_message(channel, CMD_YUBIKEY_WRITE_CONFIG, &[])
                 }

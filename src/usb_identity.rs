@@ -3,7 +3,6 @@
 use usb_gadget_worker::{StringDescriptor, UsbPersonality, UsbSpeed};
 
 pub(crate) const FIDO_INTERFACE: u8 = 0;
-pub(crate) const CCID_INTERFACE: u8 = 1;
 pub(crate) const FIDO_OUT: u8 = 0x03;
 pub(crate) const FIDO_IN: u8 = 0x83;
 pub(crate) const CCID_OUT: u8 = 0x01;
@@ -32,8 +31,8 @@ pub(crate) const FIDO_HID_DESCRIPTOR: [u8; 9] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct UsbInterfaces {
     otp: bool,
-    fido: bool,
-    ccid: bool,
+    pub(crate) fido: bool,
+    pub(crate) ccid: bool,
 }
 
 impl UsbInterfaces {
@@ -43,6 +42,23 @@ impl UsbInterfaces {
             fido: true,
             ccid: true,
         }
+    }
+
+    pub(crate) fn from_management(
+        management: &virtual_yubikey_core::Management,
+    ) -> std::io::Result<Self> {
+        let (fido, ccid) = management
+            .usb_interface_groups()
+            .map_err(|_| std::io::Error::other("Management state lock poisoned"))?;
+        Ok(Self {
+            otp: false,
+            fido,
+            ccid,
+        })
+    }
+
+    pub(crate) fn ccid_interface(self) -> u8 {
+        u8::from(self.fido)
     }
 
     const fn mask(self) -> u16 {
@@ -91,10 +107,11 @@ impl UsbIdentity {
     }
 }
 
-pub(crate) const USB_IDENTITY: UsbIdentity = UsbIdentity::yubikey_5_8(UsbInterfaces::fido_ccid());
+#[cfg(test)]
+const USB_IDENTITY: UsbIdentity = UsbIdentity::yubikey_5_8(UsbInterfaces::fido_ccid());
 
-pub(crate) fn personality() -> UsbPersonality {
-    let identity = USB_IDENTITY;
+pub(crate) fn personality(interfaces: UsbInterfaces) -> UsbPersonality {
+    let identity = UsbIdentity::yubikey_5_8(interfaces);
     let vendor = UsbIdentity::VENDOR_ID.to_le_bytes();
     let product = identity.product_id().to_le_bytes();
     let release = identity.bcd_device().to_le_bytes();
@@ -102,40 +119,46 @@ pub(crate) fn personality() -> UsbPersonality {
         18, 1, 0x00, 0x02, 0, 0, 0, 64, vendor[0], vendor[1], product[0], product[1], release[0],
         release[1], 1, 2, 0, 1,
     ];
-    UsbPersonality::new(UsbSpeed::FullSpeed, device, configuration_descriptor())
-        .with_string(StringDescriptor::new(0, 0, [4, 3, 0x09, 0x04]))
-        .with_string(StringDescriptor::new(
-            1,
-            0x0409,
-            string_descriptor(UsbIdentity::MANUFACTURER),
-        ))
-        .with_string(StringDescriptor::new(
-            2,
-            0x0409,
-            string_descriptor(identity.product()),
-        ))
+    UsbPersonality::new(
+        UsbSpeed::FullSpeed,
+        device,
+        configuration_descriptor(interfaces),
+    )
+    .with_string(StringDescriptor::new(0, 0, [4, 3, 0x09, 0x04]))
+    .with_string(StringDescriptor::new(
+        1,
+        0x0409,
+        string_descriptor(UsbIdentity::MANUFACTURER),
+    ))
+    .with_string(StringDescriptor::new(
+        2,
+        0x0409,
+        string_descriptor(identity.product()),
+    ))
 }
 
-fn configuration_descriptor() -> Vec<u8> {
+fn configuration_descriptor(interfaces: UsbInterfaces) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&[9, 4, FIDO_INTERFACE, 0, 2, 0x03, 0, 0, 0]);
-    body.extend_from_slice(&FIDO_HID_DESCRIPTOR);
-    endpoint(&mut body, FIDO_IN, 0x03, 64, 5);
-    endpoint(&mut body, FIDO_OUT, 0x03, 64, 5);
-
-    body.extend_from_slice(&[9, 4, CCID_INTERFACE, 0, 3, 0x0b, 0, 0, 0]);
-    body.extend_from_slice(&ccid_functional_descriptor());
-    endpoint(&mut body, CCID_OUT, 0x02, CCID_BULK_PACKET_SIZE, 0);
-    endpoint(&mut body, CCID_IN, 0x02, CCID_BULK_PACKET_SIZE, 0);
-    endpoint(&mut body, CCID_INTERRUPT_IN, 0x03, 8, 32);
-
+    if interfaces.fido {
+        body.extend_from_slice(&[9, 4, FIDO_INTERFACE, 0, 2, 0x03, 0, 0, 0]);
+        body.extend_from_slice(&FIDO_HID_DESCRIPTOR);
+        endpoint(&mut body, FIDO_IN, 0x03, 64, 5);
+        endpoint(&mut body, FIDO_OUT, 0x03, 64, 5);
+    }
+    if interfaces.ccid {
+        body.extend_from_slice(&[9, 4, interfaces.ccid_interface(), 0, 3, 0x0b, 0, 0, 0]);
+        body.extend_from_slice(&ccid_functional_descriptor());
+        endpoint(&mut body, CCID_OUT, 0x02, CCID_BULK_PACKET_SIZE, 0);
+        endpoint(&mut body, CCID_IN, 0x02, CCID_BULK_PACKET_SIZE, 0);
+        endpoint(&mut body, CCID_INTERRUPT_IN, 0x03, 8, 32);
+    }
     let total_length = u16::try_from(9 + body.len()).expect("USB configuration is too large");
     let mut configuration = vec![
         9,
         2,
         total_length as u8,
         (total_length >> 8) as u8,
-        2,
+        u8::from(interfaces.fido) + u8::from(interfaces.ccid),
         1,
         0,
         0x80,
@@ -218,7 +241,7 @@ mod tests {
 
     #[test]
     fn worker_publishes_the_complete_composite_personality() {
-        let personality = personality();
+        let personality = personality(UsbInterfaces::fido_ccid());
         assert_eq!(personality.device_descriptor.len(), 18);
         assert_eq!(personality.configuration_descriptor.len(), 125);
         assert_eq!(personality.configuration_descriptor[4], 2);

@@ -143,7 +143,7 @@ For a USB gadget, ConfigFS describes questions such as:
   order?
 - Which UDC should expose the finished gadget to the host?
 
-A simplified Virtual YubiKey tree looks like this:
+The default Virtual YubiKey configuration uses a single FunctionFS function.
 
 ```text
 /sys/kernel/config/usb_gadget/virtual-yubikey/
@@ -152,11 +152,9 @@ A simplified Virtual YubiKey tree looks like this:
 ├── strings/0x409/manufacturer       # Yubico
 ├── strings/0x409/product            # YubiKey Gadget FIDO+CCID
 ├── functions/
-│   ├── hid.fido                     # kernel HID gadget function
-│   └── ffs.ccid                     # userspace FunctionFS function
+│   └── ffs.virtual-yubikey
 ├── configs/c.1/
-│   ├── hid.fido -> ../../functions/hid.fido
-│   └── ffs.ccid -> ../../functions/ffs.ccid
+│   └── ffs.virtual-yubikey -> ../../functions/ffs.virtual-yubikey
 └── UDC                              # write 1000480000.usb to attach
 ```
 
@@ -174,9 +172,10 @@ the compatibility naming and host-tool classification behavior.
 
 ### FunctionFS: implement a USB function in userspace
 
-Virtual YubiKey exposes both FIDO HID and CCID through one FunctionFS composite
-function. This keeps the USB personality under worker control and gives both
-applications the same direct endpoint model.
+Virtual YubiKey publishes the [enabled interface groups](management.md#usb-re-enumeration)
+through one FunctionFS function. The default layout includes FIDO HID and CCID.
+The supervisor uses the same endpoint transfer protocol for single-interface
+layouts.
 
 The supervisor mounts an instance such as:
 
@@ -235,7 +234,7 @@ For Virtual YubiKey both applications use the same mechanism:
 | Interface | Device composition | Runtime protocol path |
 | --- | --- | --- |
 | FIDO HID | FunctionFS interface 0 | Interrupt OUT/IN files directly to the worker |
-| CCID | FunctionFS interface 1 | Bulk OUT/IN and interrupt IN files directly to the worker |
+| CCID | FunctionFS interface 1 with HID, 0 alone | Bulk OUT/IN and interrupt IN files directly to the worker |
 
 The worker owns the descriptor contents and runtime behavior. The supervisor
 validates and publishes the declaration, opens the USB paths, forwards ep0
@@ -257,7 +256,7 @@ sequenceDiagram
     G-->>W: InitialResources
     W-->>G: Configure + UsbPersonality CBOR
     G->>K: Create ConfigFS gadget; mount and publish FunctionFS
-    G-->>W: UsbEndpoints + five FunctionFS FDs
+    G-->>W: UsbEndpoints + FunctionFS data FDs
     W-->>G: Serving
     G->>K: Link function and write UDC name
     K->>H: Connect and enumerate over USB
@@ -268,7 +267,10 @@ sequenceDiagram
 
 The gadget remains unbound while it is incomplete. The host sees it only after
 the supervisor has accepted and published the personality and the worker has
-validated all five endpoint handles.
+validated the endpoint handles for the advertised layout. HID uses two
+endpoints and CCID uses three. On Management reboot the worker sends a
+nonempty replacement configuration after the reply completes. Control
+requests still use the previous interface numbers until quiescence.
 
 ## What the supervisor does
 

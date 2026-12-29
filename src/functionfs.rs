@@ -2,7 +2,9 @@
 
 use crate::STOP_REQUESTED;
 use crate::diagnostics::{self, Level};
+use crate::usb_identity::UsbInterfaces;
 use durable_state::{MutationReceipt, PersistenceMode};
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +57,7 @@ pub(crate) fn run_worker(
         FidoConfiguration::default(),
     )?;
     let management = device.management();
+    let usb_management = management.clone();
     let (card, authenticator) = device.separate_fido();
     let fido_state = Arc::new(Mutex::new(authenticator));
     let ccid_state = Arc::new(Mutex::new(crate::ccid::Device::from_device(card)));
@@ -86,7 +89,6 @@ pub(crate) fn run_worker(
         state: ccid_state,
         persistence: device_handle,
     };
-    let personality = crate::usb_identity::personality().to_cbor()?;
     let keepalive = crate::keepalive::Scheduler::start()?;
     let display = crate::display::Controller::start(display_bus, display_control, display_kind)?;
     let buttons =
@@ -97,17 +99,24 @@ pub(crate) fn run_worker(
                 return Err(error);
             }
         };
-    let result = runtime::run(
-        &YubiKeyWorker {
-            serial,
-            fido,
-            smartcard,
-            storage,
-            keepalive: &keepalive,
-            display: &display,
-            touch_sensor: buttons.touch_sensor(),
+    let worker = YubiKeyWorker {
+        pending: Cell::new(None),
+        active: Cell::new(UsbInterfaces::fido_ccid()),
+        serial,
+        fido,
+        smartcard,
+        storage,
+        keepalive: &keepalive,
+        display: &display,
+        touch_sensor: buttons.touch_sensor(),
+    };
+    let result = runtime::run_dynamic(
+        &worker,
+        |publication| {
+            let interfaces = UsbInterfaces::from_management(&usb_management)?;
+            worker.pending.set(Some((interfaces, publication)));
+            crate::usb_identity::personality(interfaces).to_cbor()
         },
-        &personality,
         reconnect_button,
         usb_gadget_worker_io::reconnect_pressed,
     );
@@ -122,6 +131,9 @@ pub(crate) fn run_worker(
 }
 
 struct YubiKeyWorker<'a> {
+    // Control transfers still target the old layout until Quiesced.
+    pending: Cell<Option<(UsbInterfaces, runtime::Publication)>>,
+    active: Cell<UsbInterfaces>,
     serial: u32,
     fido: AppletPersistenceHandle<FidoAuthenticator>,
     smartcard: CcidPersistenceHandle,
@@ -142,37 +154,62 @@ impl Worker for YubiKeyWorker<'_> {
         use crate::usb_identity::{
             CCID_BULK_PACKET_SIZE, CCID_IN, CCID_INTERRUPT_IN, CCID_OUT, FIDO_IN, FIDO_OUT,
         };
-        let [fido_out, fido_in, ccid_out, ccid_in, ccid_interrupt] = runtime::endpoint_files(
-            record,
-            [
-                (FIDO_OUT, 3, 64),
-                (FIDO_IN, 3, 64),
-                (CCID_OUT, 2, CCID_BULK_PACKET_SIZE),
-                (CCID_IN, 2, CCID_BULK_PACKET_SIZE),
-                (CCID_INTERRUPT_IN, 3, 8),
-            ],
-        )?
-        .map(File::from);
-        // Reinsertion starts a new power cycle. Ordinary bus events and
-        // CTAPHID INIT must not clear the temporary FIDO PIN block.
+        let (interfaces, publication) = self
+            .pending
+            .take()
+            .ok_or_else(|| io::Error::other("no published personality"))?;
+        let insertion = publication == runtime::Publication::Insertion;
+        let hid_out = (FIDO_OUT, 3, 64);
+        let hid_in = (FIDO_IN, 3, 64);
+        let bulk_out = (CCID_OUT, 2, CCID_BULK_PACKET_SIZE);
+        let bulk_in = (CCID_IN, 2, CCID_BULK_PACKET_SIZE);
+        let interrupt = (CCID_INTERRUPT_IN, 3, 8);
+        let (hid, card) = match (interfaces.fido, interfaces.ccid) {
+            (true, true) => {
+                let [fido_out, fido_in, ccid_out, ccid_in, ccid_notify] = runtime::endpoint_files(
+                    record,
+                    [hid_out, hid_in, bulk_out, bulk_in, interrupt],
+                )?
+                .map(File::from);
+                (
+                    Some([fido_out, fido_in]),
+                    Some([ccid_out, ccid_in, ccid_notify]),
+                )
+            }
+            (true, false) => (
+                Some(runtime::endpoint_files(record, [hid_out, hid_in])?.map(File::from)),
+                None,
+            ),
+            (false, true) => (
+                None,
+                Some(
+                    runtime::endpoint_files(record, [bulk_out, bulk_in, interrupt])?
+                        .map(File::from),
+                ),
+            ),
+            (false, false) => return invalid("no USB management path"),
+        };
+        self.active.set(interfaces);
+        // Software reconfiguration must not clear the volatile PIN block
+        // or restart the CTAP reset window.
         self.smartcard
             .state
             .lock()
             .map_err(|_| io::Error::other("smart-card state lock poisoned"))?
-            .power_cycle()?;
-        self.fido
-            .state()
-            .lock()
-            .map_err(|_| io::Error::other("FIDO state lock poisoned"))?
-            .power_cycle();
-        Endpoints {
-            fido_out,
-            fido_in,
-            ccid_out,
-            ccid_in,
-            ccid_interrupt,
+            .start_generation(insertion)?;
+        {
+            let mut fido = self
+                .fido
+                .state()
+                .lock()
+                .map_err(|_| io::Error::other("FIDO state lock poisoned"))?;
+            if insertion {
+                fido.power_cycle();
+            } else {
+                fido.reset_connection();
+            }
         }
-        .start(
+        Endpoints { hid, card }.start(
             self.fido.clone(),
             self.smartcard.clone(),
             EndpointServices {
@@ -186,14 +223,20 @@ impl Worker for YubiKeyWorker<'_> {
         )
     }
 
+    fn take_replacement_request(&self, runtime: &EndpointRuntime) -> bool {
+        runtime.reboot.swap(false, Ordering::AcqRel)
+    }
+
     fn ready(&self, generation: u32) {
+        let interfaces = self.active.get();
         diagnostics::log(
             Level::Info,
             "worker",
             "ready",
             format_args!(
-                "serial={} generation={generation} usb_endpoints=5",
-                self.serial
+                "serial={} generation={generation} usb_endpoints={}",
+                self.serial,
+                2 * u8::from(interfaces.fido) + 3 * u8::from(interfaces.ccid)
             ),
         );
     }
@@ -232,6 +275,7 @@ impl Worker for YubiKeyWorker<'_> {
             UsbBusEvent::Unbind => self.display.unbind(),
             UsbBusEvent::Suspend => self.display.suspend(),
             UsbBusEvent::Resume => self.display.resume(),
+            UsbBusEvent::Enable | UsbBusEvent::Disable if !self.active.get().ccid => Ok(()),
             UsbBusEvent::Enable | UsbBusEvent::Disable => runtime
                 .notifications
                 .send(SlotEvent::Bus(event == UsbBusEvent::Enable))
@@ -240,16 +284,13 @@ impl Worker for YubiKeyWorker<'_> {
     }
 
     fn control_request(&self, request: &[u8]) -> io::Result<Vec<u8>> {
-        respond_to_control_request(request)
+        respond_to_control_request(self.active.get(), request)
     }
 }
 
 struct Endpoints {
-    fido_out: File,
-    fido_in: File,
-    ccid_out: File,
-    ccid_in: File,
-    ccid_interrupt: File,
+    hid: Option<[File; 2]>,
+    card: Option<[File; 3]>,
 }
 
 struct WorkerStorage {
@@ -272,6 +313,7 @@ struct EndpointServices<'a> {
 }
 
 struct HidRuntime {
+    reboot: Arc<AtomicBool>,
     notifications: Arc<Sender<SlotEvent>>,
     serial: u32,
     persistence: DevicePersistenceHandle,
@@ -282,6 +324,7 @@ struct HidRuntime {
 }
 
 struct CcidRuntime {
+    reboot: Arc<AtomicBool>,
     notifications: Arc<Sender<SlotEvent>>,
     fido: AppletPersistenceHandle<FidoAuthenticator>,
     fido_operations: Arc<FidoOperationCoordinator>,
@@ -308,7 +351,8 @@ impl FidoOperationCoordinator {
 
 struct EndpointRuntime {
     notifications: Arc<Sender<SlotEvent>>,
-    threads: [runtime::EndpointThread; 5],
+    threads: Vec<runtime::EndpointThread>,
+    reboot: Arc<AtomicBool>,
 }
 
 impl EndpointRuntime {
@@ -333,13 +377,8 @@ impl Endpoints {
             touch_sensor,
             lifecycle,
         } = services;
-        let Self {
-            fido_out,
-            fido_in,
-            ccid_out,
-            ccid_in,
-            mut ccid_interrupt,
-        } = self;
+        let mut threads = Vec::new();
+        let reboot = Arc::new(AtomicBool::new(false));
         let (notification_tx, notification_rx) = mpsc::channel();
         let notification_tx = Arc::new(notification_tx);
         touch_sensor.route_idle_touches(&notification_tx);
@@ -351,89 +390,98 @@ impl Endpoints {
         let fido_operations = Arc::new(FidoOperationCoordinator::default());
 
         let management_persistence = ccid.persistence.clone();
-        // A host may stop polling interrupt IN. Keep the slot and its
-        // inactivity timer running, coalescing notifications to the latest state.
-        let (wake, pending) = mpsc::sync_channel(1);
-        let inserted = Arc::new(AtomicBool::new(false));
-        let slot = ccid.state.clone();
-        let slot_thread = runtime::spawn_endpoint("ccid-slot", {
-            let inserted = inserted.clone();
-            move || {
-                serve_slot_events(notification_rx, slot, |present| {
-                    inserted.store(present, Ordering::Release);
-                    let _ = wake.try_send(());
-                })
-            }
-        })?;
-        let notification_thread = runtime::spawn_endpoint("ccid-notify", move || {
-            while pending.recv().is_ok() && !stopping() {
-                let present = inserted.load(Ordering::Acquire);
-                write_transfer(&mut ccid_interrupt, &[0x50, 0x02 | u8::from(present)])?;
-                diagnostics::log(
-                    Level::Debug,
-                    "ccid",
-                    "slot_change_notification",
-                    format_args!("slot=0 present={present} changed=true"),
-                );
-            }
-            Ok(())
-        })?;
+        if let Some([ccid_out, ccid_in, mut ccid_interrupt]) = self.card {
+            // A host may stop polling interrupt IN. Keep the slot and its
+            // inactivity timer running, coalescing notifications to the latest state.
+            let (wake, pending) = mpsc::sync_channel(1);
+            let inserted = Arc::new(AtomicBool::new(false));
+            let slot = ccid.state.clone();
+            let slot_thread = runtime::spawn_endpoint("ccid-slot", {
+                let inserted = inserted.clone();
+                move || {
+                    serve_slot_events(notification_rx, slot, |present| {
+                        inserted.store(present, Ordering::Release);
+                        let _ = wake.try_send(());
+                    })
+                }
+            })?;
+            let notification_thread = runtime::spawn_endpoint("ccid-notify", move || {
+                while pending.recv().is_ok() && !stopping() {
+                    let present = inserted.load(Ordering::Acquire);
+                    write_transfer(&mut ccid_interrupt, &[0x50, 0x02 | u8::from(present)])?;
+                    diagnostics::log(
+                        Level::Debug,
+                        "ccid",
+                        "slot_change_notification",
+                        format_args!("slot=0 present={present} changed=true"),
+                    );
+                }
+                Ok(())
+            })?;
 
-        // Keep OUT reception independent of IN completion. A host whose read
-        // fills exactly may consume a trailing IN ZLP only during its next
-        // exchange, after it has sent that exchange's OUT command.
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let ccid_reply_thread =
-            runtime::spawn_endpoint("ccid-in", move || serve_ccid_replies(ccid_in, reply_rx))?;
+            // Keep OUT reception independent of IN completion. A host whose read
+            // fills exactly may consume a trailing IN ZLP only during its next
+            // exchange, after it has sent that exchange's OUT command.
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let ccid_reply_thread =
+                runtime::spawn_endpoint("ccid-in", move || serve_ccid_replies(ccid_in, reply_rx))?;
 
-        let ccid_thread = runtime::spawn_endpoint("ccid-usb", {
-            let notifications = notification_tx.clone();
-            let clock = keepalive.handle();
-            let display_activity = display_activity.clone();
-            let presence = presence.clone();
-            let fido = fido.clone();
-            let fido_operations = Arc::clone(&fido_operations);
-            let lifecycle = Arc::clone(&lifecycle);
-            move || {
-                let runtime = CcidRuntime {
-                    notifications,
-                    fido,
-                    fido_operations,
-                    presence,
-                    clock,
-                    display_activity,
-                    lifecycle,
-                };
-                serve_ccid(ccid_out, reply_tx, ccid, runtime)
-            }
-        })?;
+            let ccid_thread = runtime::spawn_endpoint("ccid-usb", {
+                let reboot = reboot.clone();
+                let notifications = notification_tx.clone();
+                let clock = keepalive.handle();
+                let display_activity = display_activity.clone();
+                let presence = presence.clone();
+                let fido = fido.clone();
+                let fido_operations = Arc::clone(&fido_operations);
+                let lifecycle = Arc::clone(&lifecycle);
+                move || {
+                    let runtime = CcidRuntime {
+                        reboot,
+                        notifications,
+                        fido,
+                        fido_operations,
+                        presence,
+                        clock,
+                        display_activity,
+                        lifecycle,
+                    };
+                    serve_ccid(ccid_out, reply_tx, ccid, runtime)
+                }
+            })?;
 
-        let fido_thread = runtime::spawn_endpoint("fido-hid", {
-            let runtime = HidRuntime {
-                notifications: notification_tx.clone(),
-                serial,
-                persistence: management_persistence,
-                presence,
-                operations: fido_operations,
-                clock: keepalive.handle(),
-                lifecycle,
-            };
-            move || serve_hid(fido_out, fido_in, fido, runtime)
-        })?;
-        Ok(EndpointRuntime {
-            notifications: notification_tx,
-            threads: [
+            threads.extend([
                 slot_thread,
                 notification_thread,
                 ccid_thread,
                 ccid_reply_thread,
-                fido_thread,
-            ],
+            ]);
+        }
+        if let Some([fido_out, fido_in]) = self.hid {
+            let fido_thread = runtime::spawn_endpoint("fido-hid", {
+                let runtime = HidRuntime {
+                    reboot: reboot.clone(),
+                    notifications: notification_tx.clone(),
+                    serial,
+                    persistence: management_persistence,
+                    presence,
+                    operations: fido_operations,
+                    clock: keepalive.handle(),
+                    lifecycle,
+                };
+                move || serve_hid(fido_out, fido_in, fido, runtime)
+            })?;
+            threads.push(fido_thread);
+        }
+        Ok(EndpointRuntime {
+            notifications: notification_tx,
+            threads,
+            reboot,
         })
     }
 }
 
-fn respond_to_control_request(request: &[u8]) -> io::Result<Vec<u8>> {
+fn respond_to_control_request(interfaces: UsbInterfaces, request: &[u8]) -> io::Result<Vec<u8>> {
     let setup: &[u8; 8] = request
         .get(..8)
         .ok_or_else(|| data_error("truncated USB control request"))?
@@ -455,35 +503,47 @@ fn respond_to_control_request(request: &[u8]) -> io::Result<Vec<u8>> {
 
     let answer: Option<Vec<u8>> = match (request_type, request_code, value, index) {
         (0x81, 0x06, 0x2200, interface)
-            if interface == crate::usb_identity::FIDO_INTERFACE as u16 =>
+            if interfaces.fido && interface == crate::usb_identity::FIDO_INTERFACE as u16 =>
         {
             Some(crate::usb_identity::FIDO_REPORT_DESCRIPTOR.to_vec())
         }
         (0x81, 0x06, 0x2100, interface)
-            if interface == crate::usb_identity::FIDO_INTERFACE as u16 =>
+            if interfaces.fido && interface == crate::usb_identity::FIDO_INTERFACE as u16 =>
         {
             Some(crate::usb_identity::FIDO_HID_DESCRIPTOR.to_vec())
         }
-        (0xa1, 0x02, _, interface) if interface == crate::usb_identity::FIDO_INTERFACE as u16 => {
+        (0xa1, 0x02, _, interface)
+            if interfaces.fido && interface == crate::usb_identity::FIDO_INTERFACE as u16 =>
+        {
             Some(vec![0])
         }
-        (0xa1, 0x03, _, interface) if interface == crate::usb_identity::FIDO_INTERFACE as u16 => {
+        (0xa1, 0x03, _, interface)
+            if interfaces.fido && interface == crate::usb_identity::FIDO_INTERFACE as u16 =>
+        {
             Some(vec![1])
         }
         (0x21, 0x0a | 0x0b, _, interface)
-            if interface == crate::usb_identity::FIDO_INTERFACE as u16 && output.is_empty() =>
+            if interfaces.fido
+                && interface == crate::usb_identity::FIDO_INTERFACE as u16
+                && output.is_empty() =>
         {
             return Ok(vec![1]);
         }
         (0x21, 0x01, _, interface)
-            if interface == crate::usb_identity::CCID_INTERFACE as u16 && output.is_empty() =>
+            if interfaces.ccid
+                && interface == interfaces.ccid_interface() as u16
+                && output.is_empty() =>
         {
             return Ok(vec![1]);
         }
-        (0xa1, 0x02, _, interface) if interface == crate::usb_identity::CCID_INTERFACE as u16 => {
+        (0xa1, 0x02, _, interface)
+            if interfaces.ccid && interface == interfaces.ccid_interface() as u16 =>
+        {
             Some(4_000_u32.to_le_bytes().to_vec())
         }
-        (0xa1, 0x03, _, interface) if interface == crate::usb_identity::CCID_INTERFACE as u16 => {
+        (0xa1, 0x03, _, interface)
+            if interfaces.ccid && interface == interfaces.ccid_interface() as u16 =>
+        {
             Some(307_200_u32.to_le_bytes().to_vec())
         }
         _ => None,
@@ -550,11 +610,12 @@ fn serve_slot_events(
 
 fn serve_ccid(
     mut output: File,
-    replies_out: SyncSender<Vec<u8>>,
+    replies_out: SyncSender<CcidReply>,
     ccid: CcidPersistenceHandle,
     runtime: CcidRuntime,
 ) -> io::Result<()> {
     let CcidRuntime {
+        reboot,
         notifications,
         fido,
         fido_operations,
@@ -585,7 +646,14 @@ fn serve_ccid(
                 Ok(length) => {
                     ccid.persistence.check_health()?;
                     let _activity = display_activity.begin();
-                    let (replies, applet_mutation, force_fido, fido_mutations, config_changed) = {
+                    let (
+                        replies,
+                        applet_mutation,
+                        force_fido,
+                        fido_mutations,
+                        config_changed,
+                        restart,
+                    ) = {
                         let mut state = ccid
                             .state
                             .lock()
@@ -625,7 +693,7 @@ fn serve_ccid(
                                     }
                                 }
                             },
-                            |keepalive| queue_ccid_reply(&replies_out, keepalive.to_vec()),
+                            |keepalive| queue_ccid_reply(&replies_out, keepalive.to_vec(), None),
                         )?;
                         if let Some(error) = fido_error {
                             return Err(error);
@@ -640,6 +708,7 @@ fn serve_ccid(
                             force_fido,
                             fido_mutations,
                             config_changed,
+                            state.take_management_reboot(),
                         )
                     };
                     // The one writer may snapshot CCID as well as FIDO. Wait or
@@ -654,8 +723,11 @@ fn serve_ccid(
                         mutation.wait()?;
                     }
                     ccid.persistence.check_health()?;
-                    for reply in replies {
-                        queue_ccid_reply(&replies_out, reply)?;
+                    // Let the writer signal only after the final bulk-IN transfer.
+                    let mut replies = replies.into_iter().peekable();
+                    while let Some(reply) = replies.next() {
+                        let signal = (restart && replies.peek().is_none()).then(|| reboot.clone());
+                        queue_ccid_reply(&replies_out, reply, signal)?;
                     }
                     if config_changed {
                         let _ = notifications.send(SlotEvent::Settings);
@@ -677,6 +749,7 @@ fn serve_hid(
     runtime: HidRuntime,
 ) -> io::Result<()> {
     let HidRuntime {
+        reboot,
         notifications,
         serial,
         persistence,
@@ -884,8 +957,12 @@ fn serve_hid(
                         return Err(error);
                     }
                     persistence.check_health()?;
+                    let mut completed = !replies.is_empty();
                     for reply in replies {
-                        write_transfer(&mut input, &reply)?;
+                        completed &= write_transfer(&mut input, &reply)?;
+                    }
+                    if ctaphid.take_management_reboot() && completed {
+                        reboot.store(true, Ordering::Release);
                     }
                 }
             }
@@ -1358,21 +1435,36 @@ fn ctap_status_name(status: u8) -> &'static str {
     }
 }
 
-fn queue_ccid_reply(sender: &SyncSender<Vec<u8>>, reply: Vec<u8>) -> io::Result<()> {
+struct CcidReply {
+    bytes: Vec<u8>,
+    reboot: Option<Arc<AtomicBool>>,
+}
+
+fn queue_ccid_reply(
+    sender: &SyncSender<CcidReply>,
+    bytes: Vec<u8>,
+    reboot: Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
     sender
-        .send(reply)
+        .send(CcidReply { bytes, reboot })
         .map_err(|_| io::Error::other("CCID response writer stopped"))
 }
 
-fn serve_ccid_replies(mut input: impl Write, replies: Receiver<Vec<u8>>) -> io::Result<()> {
+fn serve_ccid_replies(mut input: impl Write, replies: Receiver<CcidReply>) -> io::Result<()> {
     while let Ok(reply) = replies.recv() {
-        write_ccid_transfer(&mut input, &reply)?;
+        if write_ccid_transfer(&mut input, &reply.bytes)?
+            && let Some(reboot) = reply.reboot
+        {
+            reboot.store(true, Ordering::Release);
+        }
     }
     Ok(())
 }
 
-fn write_ccid_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    write_transfer(file, bytes)?;
+fn write_ccid_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<bool> {
+    if !write_transfer(file, bytes)? {
+        return Ok(false);
+    }
     // CCID 1.1 section 3.1 requires a ZLP after every bulk-IN message
     // ending on a full packet, independently of the host's read-buffer size.
     if !bytes.is_empty()
@@ -1380,15 +1472,16 @@ fn write_ccid_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
             .len()
             .is_multiple_of(crate::usb_identity::CCID_BULK_PACKET_SIZE as usize)
     {
-        write_transfer(file, &[])?;
+        return write_transfer(file, &[]);
     }
-    Ok(())
+    Ok(true)
 }
 
-fn write_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+/// A cancelled transfer retires normally but cannot acknowledge a reboot.
+fn write_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<bool> {
     loop {
         match file.write(bytes) {
-            Ok(length) if length == bytes.len() => return Ok(()),
+            Ok(length) if length == bytes.len() => return Ok(true),
             Ok(length) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -1399,7 +1492,7 @@ fn write_transfer(file: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if endpoint_is_unavailable(&error) => return Ok(()),
+            Err(error) if endpoint_is_unavailable(&error) => return Ok(false),
             Err(error) => return Err(error),
         }
     }
@@ -1467,16 +1560,43 @@ mod tests {
                 replies,
             )
         });
-        queue_ccid_reply(&sender, vec![0; 64]).unwrap();
+        let reboot = Arc::new(AtomicBool::new(false));
+        queue_ccid_reply(&sender, vec![0; 64], Some(reboot.clone())).unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), 64);
         assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
         // This send must complete while the previous response's ZLP is still
         // waiting for the host. The OUT loop can then accept another command.
-        sender.try_send(vec![0; 12]).unwrap();
+        assert!(!reboot.load(Ordering::Acquire));
+        sender
+            .try_send(CcidReply {
+                bytes: vec![0; 12],
+                reboot: None,
+            })
+            .unwrap();
         release.send(()).unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), 12);
         drop(sender);
         writer.join().unwrap().unwrap();
+        assert!(reboot.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancelled_ccid_write_does_not_acknowledge_reboot() {
+        struct Cancelled;
+        impl Write for Cancelled {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(108))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sender, replies) = mpsc::sync_channel(1);
+        let reboot = Arc::new(AtomicBool::new(false));
+        queue_ccid_reply(&sender, vec![0; 12], Some(reboot.clone())).unwrap();
+        drop(sender);
+        serve_ccid_replies(Cancelled, replies).unwrap();
+        assert!(!reboot.load(Ordering::Acquire));
     }
 
     #[test]

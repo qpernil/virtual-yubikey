@@ -231,7 +231,7 @@ fn request_eject(worker: &mut Harness) -> u32 {
     let absent = worker.receive().unwrap();
     assert_eq!(absent.kind, Kind::Configure);
     assert!(absent.body.is_empty());
-    assert_eq!(absent.generation, 1);
+    assert_eq!(absent.generation, worker.generation());
     absent.request_id
 }
 
@@ -372,6 +372,150 @@ fn select_applet(worker: &Harness, seq: u8, aid: &[u8]) {
     assert!(ccid(worker, 0x6f, seq, &select).ends_with(&[0x90, 0]));
 }
 
+fn replace_usb(worker: &mut Harness, pid: u16) {
+    let old = worker.generation();
+    let replacement = worker.receive().unwrap();
+    assert_eq!(replacement.kind, Kind::Configure);
+    assert_eq!(replacement.generation, old);
+    assert!(!replacement.body.is_empty());
+    worker.quiesce(replacement.request_id).unwrap();
+    let personality = worker.accept_configuration(replacement).unwrap();
+    assert_eq!(worker.generation(), old + 1);
+    assert_eq!(personality.device_descriptor[10..12], pid.to_le_bytes());
+    let config = &personality.configuration_descriptor;
+    assert_eq!(config[4], if pid == 0x0406 { 2 } else { 1 });
+    assert_eq!(config[11], 0);
+    let fido = pid & 2 != 0;
+    let card = pid & 4 != 0;
+    for address in [HID_OUT, HID_IN] {
+        assert_eq!(worker.endpoint(address).is_ok(), fido);
+    }
+    for address in [CCID_OUT, CCID_IN, 0x82] {
+        assert_eq!(worker.endpoint(address).is_ok(), card);
+    }
+    worker.activate().unwrap();
+    let hid_report = worker
+        .control([0x81, 6, 0, 0x22, 0, 0, 34, 0], &[])
+        .unwrap();
+    assert_eq!(hid_report.len(), if fido { 35 } else { 1 });
+    let clocks = worker
+        .control([0xa1, 2, 0, 0, u8::from(fido), 0, 4, 0], &[])
+        .unwrap();
+    if card {
+        assert_eq!(clocks, [2, 0xa0, 0x0f, 0, 0]);
+        assert_eq!(worker.endpoint(0x82).unwrap().receive().unwrap(), [0x50, 3]);
+    } else {
+        assert_eq!(clocks, [0]);
+    }
+}
+
+#[test]
+fn management_reboot_switches_between_composite_card_and_hid() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    // Disable both FIDO protocols. The response must precede detachment.
+    let card_only = [0, 0x1c, 0, 0, 7, 6, 0x0c, 0, 3, 2, 1, 0x3c];
+    assert_eq!(&ccid(&worker, 0x6f, 3, &card_only)[10..], [0x90, 0]);
+    replace_usb(&mut worker, 0x0404);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    let info = ccid(&worker, 0x6f, 3, &[0, 0x1d, 0, 0, 0]);
+    assert!(info.windows(4).any(|v| v == [3, 2, 1, 0x3c]));
+    // Turn off the last card application and leave only FIDO2.
+    let hid_only = [0, 0x1c, 0, 0, 7, 6, 3, 2, 2, 4, 0x0c, 0];
+    assert_eq!(&ccid(&worker, 0x6f, 4, &hid_only)[10..], [0x90, 0]);
+    replace_usb(&mut worker, 0x0402);
+    let channel = init(&worker);
+    assert_eq!(hid(&worker, channel, 0x10, &[4])[0], 0);
+    assert!(
+        hid(&worker, channel, 0x42, &[0])
+            .windows(4)
+            .any(|v| v == [3, 2, 2, 4])
+    );
+    worker.shutdown().unwrap();
+
+    // The first configuration after restart must reflect the saved mask.
+    let mut worker = launch(&directory);
+    assert_eq!(
+        worker.configure().unwrap().device_descriptor[10..12],
+        [2, 4]
+    );
+    worker.activate().unwrap();
+    barrier(&mut worker);
+    assert!(hid(&worker, init(&worker), 0x43, &[6, 3, 2, 3, 0x3e, 0x0c, 0]).is_empty());
+    replace_usb(&mut worker, 0x0406);
+    let info = hid(&worker, init(&worker), 0x42, &[0]);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    let response = ccid(&worker, 0x6f, 3, &[0, 0x1d, 0, 0, 0]);
+    assert_eq!(&response[10..response.len() - 2], info);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn rejected_replacement_keeps_old_controls_until_manual_reinsertion() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    let channel = init(&worker);
+    assert!(hid(&worker, channel, 0x43, &[6, 3, 2, 0, 0x24, 12, 0]).is_empty());
+    let pending = worker.receive().unwrap();
+    assert_eq!(pending.kind, Kind::Configure);
+    let report = [0x81, 6, 0, 0x22, 0, 0, 34, 0];
+    assert_eq!(worker.control(report, &[]).unwrap().len(), 35);
+    worker
+        .send(
+            &usb_gadget_harness::Record::new(
+                Kind::ConfigurationRejected,
+                worker.generation(),
+                pending.request_id,
+                b"test rejection".to_vec(),
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(worker.control(report, &[]).unwrap().len(), 35);
+    assert_eq!(hid(&worker, channel, 1, b"active"), b"active");
+    eject(&mut worker);
+    reinsert(&mut worker);
+    assert!(worker.endpoint(HID_IN).is_err());
+    assert_eq!(worker.control(report, &[]).unwrap(), [0]);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn only_accepted_reboot_requests_replace_the_live_layout() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    // Duplicate reboot tags reject the whole transaction.
+    assert_eq!(
+        &ccid(&worker, 0x6f, 3, &[0, 0x1c, 0, 0, 5, 4, 12, 0, 12, 0])[10..],
+        [0x6a, 0x80]
+    );
+    let channel = init(&worker);
+    // Disable both groups without a reboot, retaining a live HID handle.
+    assert!(hid(&worker, channel, 0x43, &[4, 3, 2, 0, 0]).is_empty());
+    std::thread::sleep(Duration::from_millis(350));
+    barrier(&mut worker);
+    assert_eq!(hid(&worker, channel, 1, b"live"), b"live");
+    // A reboot alone has no persistent mutation. Keep a CCID recovery path.
+    assert!(hid(&worker, channel, 0x43, &[2, 12, 0]).is_empty());
+    replace_usb(&mut worker, 0x0404);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    assert_eq!(
+        &ccid(&worker, 0x6f, 3, &[0, 0x1c, 0, 0, 3, 2, 12, 0])[10..],
+        [0x90, 0]
+    );
+    replace_usb(&mut worker, 0x0404);
+    worker.shutdown().unwrap();
+}
+
 #[test]
 fn nfc_configuration_is_shared_but_restriction_ends_at_usb_reinsertion() {
     let directory = TestDirectory::new().unwrap();
@@ -386,6 +530,9 @@ fn nfc_configuration_is_shared_but_restriction_ends_at_usb_reinsertion() {
     select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
     let response = ccid(&worker, 0x6f, 3, &[0, 0x1d, 0, 0, 0]);
     assert_eq!(&response[10..response.len() - 2], info);
+    assert!(hid(&worker, channel, 0x43, &[2, 12, 0]).is_empty());
+    replace_usb(&mut worker, 0x0406);
+    assert_eq!(hid(&worker, init(&worker), 0x42, &[0]), info);
     eject(&mut worker);
     reinsert(&mut worker);
     let mut expected = info;

@@ -607,6 +607,7 @@ pub struct VirtualYubiKey {
     profile: DeviceProfile,
     management: Management,
     management_revision: u64,
+    management_reboot: bool,
     selected: Option<Applet>,
     chained_command: Option<ChainedCommand>,
     presence_command: Option<PresenceCommand>,
@@ -944,6 +945,7 @@ impl VirtualYubiKey {
             profile,
             management,
             management_revision: 0,
+            management_reboot: false,
             selected: None,
             chained_command: None,
             presence_command: None,
@@ -970,6 +972,11 @@ impl VirtualYubiKey {
         self.fido.management = Some(self.management.clone());
         Ok(())
     }
+    /// Consume the transient reboot request from this card's Management APDU.
+    pub fn take_management_reboot(&mut self) -> bool {
+        std::mem::take(&mut self.management_reboot)
+    }
+
     pub fn take_management_persistent_change(&mut self) -> bool {
         self.management.take_persistent_change()
     }
@@ -1377,7 +1384,9 @@ impl VirtualYubiKey {
             Some(Applet::IssuerSecurityDomain) => self
                 .security_domain
                 .exchange(command, self.secure_channel.administration_dek(protected)),
-            Some(Applet::Management) => self.management.exchange_apdu(command),
+            Some(Applet::Management) => self
+                .management
+                .exchange_apdu(command, &mut self.management_reboot),
             Some(Applet::HsmAuth) => match self.hsmauth.exchange(command, presence) {
                 hsmauth::HsmAuthExchange::Complete(response) => response,
                 hsmauth::HsmAuthExchange::PresenceRequired(policy) => {

@@ -97,6 +97,11 @@ impl Device {
     }
 
     #[cfg(unix)]
+    pub(crate) fn take_management_reboot(&mut self) -> bool {
+        self.card.take_management_reboot()
+    }
+
+    #[cfg(unix)]
     pub(crate) fn take_persistent_applets(
         &mut self,
     ) -> Vec<virtual_yubikey_core::storage::PersistentApplet> {
@@ -112,9 +117,11 @@ impl Device {
 
     /// Only a new USB generation discards incomplete transport frames.
     /// A CCID power command can share a transfer with the next command.
-    pub(crate) fn power_cycle(&mut self) -> io::Result<()> {
+    pub(crate) fn start_generation(&mut self, insertion: bool) -> io::Result<()> {
         self.buffered.clear();
-        self.card.management().usb_power_on();
+        if insertion {
+            self.card.management().usb_power_on();
+        }
         self.set_powered(false);
         self.touch_eject = self.eject_timeout()?.is_some();
         self.present = !self.touch_eject;

@@ -63,7 +63,11 @@ impl State {
     }
 }
 impl Management {
-    pub(crate) fn exchange_apdu(&self, command: &crate::CommandApdu<'_>) -> crate::ResponseApdu {
+    pub(crate) fn exchange_apdu(
+        &self,
+        command: &crate::CommandApdu<'_>,
+        reboot: &mut bool,
+    ) -> crate::ResponseApdu {
         use crate::ResponseApdu;
         let spec = match yubikey_apdu::find(yubikey_apdu::management::COMMANDS, command) {
             Ok(spec) => spec,
@@ -72,7 +76,11 @@ impl Management {
         let result = if command.ins == yubikey_apdu::management::READ_INFO.ins {
             self.read_config(command.p1)
         } else {
-            self.write_config(command.data).map(|()| Vec::new())
+            self.write_config_with_reboot(command.data)
+                .map(|requested| {
+                    *reboot |= requested;
+                    Vec::new()
+                })
         };
         match result {
             Ok(data) => ResponseApdu::success(data).checked(spec),
@@ -106,6 +114,17 @@ impl Management {
     pub fn usb_enabled_capabilities(&self) -> Result<u16, u16> {
         Ok(self.lock()?.enabled)
     }
+    /// USB interface groups for the next insertion, from a single mask snapshot.
+    /// Management stays accessible over CCID even with every application disabled.
+    pub fn usb_interface_groups(&self) -> Result<(bool, bool), u16> {
+        let enabled = self.usb_enabled_capabilities()?;
+        let fido = enabled & (CAPABILITY_U2F | CAPABILITY_FIDO2) != 0;
+        let card = enabled
+            & (CAPABILITY_OPENPGP | CAPABILITY_PIV | crate::CAPABILITY_OATH | CAPABILITY_HSMAUTH)
+            != 0;
+        Ok((fido, card || !fido))
+    }
+
     /// The restriction lasts until the next USB insertion, independently of
     /// the persistent NFC application mask and ordinary card resets.
     pub fn usb_power_on(&self) {
@@ -188,6 +207,12 @@ impl Management {
     /// Apply one complete Yubico length-prefixed TLV transaction. Unknown or
     /// unsupported settings fail atomically; configuration lock codes are never retained.
     pub fn write_config(&self, encoded: &[u8]) -> Result<(), u16> {
+        self.write_config_with_reboot(encoded).map(|_| ())
+    }
+
+    /// Return the reboot request to the transport that must acknowledge this
+    /// write. A shared "pending reboot" flag could be consumed by another link.
+    pub fn write_config_with_reboot(&self, encoded: &[u8]) -> Result<bool, u16> {
         let Some((&length, body)) = encoded.split_first() else {
             return Err(0x6a80);
         };
@@ -226,7 +251,7 @@ impl Management {
                 (0x17, [1]) if self.profile.firmware >= [5, 7, 0] => updated.nfc_restricted = true,
                 (10, code) if code.len() == 16 => new_lock = Some(code),
                 (11, code) if code.len() == 16 => unlock = Some(code),
-                (12, []) => reboot = true, // Settings apply immediately; the published USB personality stays stable.
+                (12, []) => reboot = true,
                 _ => return Err(0x6a80),
             }
         }
@@ -253,7 +278,7 @@ impl Management {
             updated.dirty = true;
         }
         *state = updated;
-        Ok(())
+        Ok(reboot)
     }
     pub fn take_persistent_change(&self) -> bool {
         self.lock()

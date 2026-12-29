@@ -38,7 +38,7 @@ supervisor owns ConfigFS, the FunctionFS mount and `ep0`, UDC lifecycle,
 privilege separation, and systemd integration. This repository owns CTAPHID,
 CCID framing, direct FunctionFS data-endpoint I/O, and device behavior. PC/SC,
 CryptoTokenKit, PKCS #11 slots, and provider policy remain in `pkcs11rs`.
-The USB gadget exposes both CCID and FIDO HID because Yubico Authenticator uses
+The default USB layout exposes both CCID and FIDO HID because Yubico Authenticator uses
 HID for FIDO operations even when the same physical device has a CCID interface.
 The physical USB CCID reader also exposes the FIDO2 applet alongside Management,
 PIV, OpenPGP, OATH, YubiHSM Auth, and Issuer SD. HID and CCID route FIDO requests to one
