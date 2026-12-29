@@ -5,8 +5,8 @@ use crate::diagnostics::{self, Level};
 use durable_state::{MutationReceipt, PersistenceMode};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::{
     thread,
@@ -159,7 +159,7 @@ impl Worker for YubiKeyWorker<'_> {
             .state
             .lock()
             .map_err(|_| io::Error::other("smart-card state lock poisoned"))?
-            .power_cycle();
+            .power_cycle()?;
         self.fido
             .state()
             .lock()
@@ -232,13 +232,10 @@ impl Worker for YubiKeyWorker<'_> {
             UsbBusEvent::Unbind => self.display.unbind(),
             UsbBusEvent::Suspend => self.display.suspend(),
             UsbBusEvent::Resume => self.display.resume(),
-            UsbBusEvent::Enable => match runtime.notifications.try_send(()) {
-                Ok(()) | Err(TrySendError::Full(())) => Ok(()),
-                Err(TrySendError::Disconnected(())) => {
-                    Err(io::Error::other("CCID notification endpoint stopped"))
-                }
-            },
-            UsbBusEvent::Disable => Ok(()),
+            UsbBusEvent::Enable | UsbBusEvent::Disable => runtime
+                .notifications
+                .send(SlotEvent::Bus(event == UsbBusEvent::Enable))
+                .map_err(|_| io::Error::other("CCID notification endpoint stopped")),
         }
     }
 
@@ -275,6 +272,7 @@ struct EndpointServices<'a> {
 }
 
 struct HidRuntime {
+    notifications: Arc<Sender<SlotEvent>>,
     serial: u32,
     persistence: DevicePersistenceHandle,
     presence: crate::presence::Service,
@@ -284,6 +282,7 @@ struct HidRuntime {
 }
 
 struct CcidRuntime {
+    notifications: Arc<Sender<SlotEvent>>,
     fido: AppletPersistenceHandle<FidoAuthenticator>,
     fido_operations: Arc<FidoOperationCoordinator>,
     presence: crate::presence::Service,
@@ -308,8 +307,8 @@ impl FidoOperationCoordinator {
 }
 
 struct EndpointRuntime {
-    notifications: SyncSender<()>,
-    threads: [runtime::EndpointThread; 4],
+    notifications: Arc<Sender<SlotEvent>>,
+    threads: [runtime::EndpointThread; 5],
 }
 
 impl EndpointRuntime {
@@ -341,7 +340,9 @@ impl Endpoints {
             ccid_in,
             mut ccid_interrupt,
         } = self;
-        let (notification_tx, notification_rx) = mpsc::sync_channel(1);
+        let (notification_tx, notification_rx) = mpsc::channel();
+        let notification_tx = Arc::new(notification_tx);
+        touch_sensor.route_idle_touches(&notification_tx);
         let presence = crate::presence::Service::new(
             storage.touch_socket.clone(),
             display_activity.clone(),
@@ -350,14 +351,29 @@ impl Endpoints {
         let fido_operations = Arc::new(FidoOperationCoordinator::default());
 
         let management_persistence = ccid.persistence.clone();
+        // A host may stop polling interrupt IN. Keep the slot and its
+        // inactivity timer running, coalescing notifications to the latest state.
+        let (wake, pending) = mpsc::sync_channel(1);
+        let inserted = Arc::new(AtomicBool::new(false));
+        let slot = ccid.state.clone();
+        let slot_thread = runtime::spawn_endpoint("ccid-slot", {
+            let inserted = inserted.clone();
+            move || {
+                serve_slot_events(notification_rx, slot, |present| {
+                    inserted.store(present, Ordering::Release);
+                    let _ = wake.try_send(());
+                })
+            }
+        })?;
         let notification_thread = runtime::spawn_endpoint("ccid-notify", move || {
-            while notification_rx.recv().is_ok() {
-                write_transfer(&mut ccid_interrupt, &[0x50, 0x03])?;
+            while pending.recv().is_ok() && !stopping() {
+                let present = inserted.load(Ordering::Acquire);
+                write_transfer(&mut ccid_interrupt, &[0x50, 0x02 | u8::from(present)])?;
                 diagnostics::log(
                     Level::Debug,
                     "ccid",
                     "slot_change_notification",
-                    format_args!("slot=0 present=true changed=true"),
+                    format_args!("slot=0 present={present} changed=true"),
                 );
             }
             Ok(())
@@ -371,6 +387,7 @@ impl Endpoints {
             runtime::spawn_endpoint("ccid-in", move || serve_ccid_replies(ccid_in, reply_rx))?;
 
         let ccid_thread = runtime::spawn_endpoint("ccid-usb", {
+            let notifications = notification_tx.clone();
             let clock = keepalive.handle();
             let display_activity = display_activity.clone();
             let presence = presence.clone();
@@ -379,6 +396,7 @@ impl Endpoints {
             let lifecycle = Arc::clone(&lifecycle);
             move || {
                 let runtime = CcidRuntime {
+                    notifications,
                     fido,
                     fido_operations,
                     presence,
@@ -392,6 +410,7 @@ impl Endpoints {
 
         let fido_thread = runtime::spawn_endpoint("fido-hid", {
             let runtime = HidRuntime {
+                notifications: notification_tx.clone(),
                 serial,
                 persistence: management_persistence,
                 presence,
@@ -404,6 +423,7 @@ impl Endpoints {
         Ok(EndpointRuntime {
             notifications: notification_tx,
             threads: [
+                slot_thread,
                 notification_thread,
                 ccid_thread,
                 ccid_reply_thread,
@@ -480,6 +500,54 @@ fn respond_to_control_request(request: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
+pub(crate) enum SlotEvent {
+    Bus(bool),
+    Settings,
+    Touch,
+}
+
+/// Sleep until a slot event or the next possible inactivity deadline.
+fn serve_slot_events(
+    events: Receiver<SlotEvent>,
+    card: Arc<Mutex<crate::ccid::Device>>,
+    notify: impl Fn(bool),
+) -> io::Result<()> {
+    let mut reported = None;
+    let mut timeout = None;
+    while !stopping() {
+        let event = if let Some(duration) = timeout {
+            match events.recv_timeout(duration) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => SlotEvent::Settings,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(event) = events.recv() else { break };
+            event
+        };
+        match event {
+            SlotEvent::Bus(false) => {
+                reported = None;
+                timeout = None;
+                continue;
+            }
+            SlotEvent::Bus(true) => reported = None,
+            _ if reported.is_none() => continue,
+            _ => {}
+        }
+        let (present, remaining) = card
+            .lock()
+            .map_err(|_| io::Error::other("smart-card state lock poisoned"))?
+            .update_slot(matches!(event, SlotEvent::Touch), Instant::now())?;
+        timeout = remaining;
+        if reported != Some(present) {
+            notify(present);
+            reported = Some(present);
+        }
+    }
+    Ok(())
+}
+
 fn serve_ccid(
     mut output: File,
     replies_out: SyncSender<Vec<u8>>,
@@ -487,6 +555,7 @@ fn serve_ccid(
     runtime: CcidRuntime,
 ) -> io::Result<()> {
     let CcidRuntime {
+        notifications,
         fido,
         fido_operations,
         presence,
@@ -516,7 +585,7 @@ fn serve_ccid(
                 Ok(length) => {
                     ccid.persistence.check_health()?;
                     let _activity = display_activity.begin();
-                    let (replies, applet_mutation, force_fido, fido_mutations) = {
+                    let (replies, applet_mutation, force_fido, fido_mutations, config_changed) = {
                         let mut state = ccid
                             .state
                             .lock()
@@ -562,10 +631,16 @@ fn serve_ccid(
                             return Err(error);
                         }
                         let changed = state.take_persistent_applets();
-                        force_fido |= changed.contains(&PersistentApplet::Management)
-                            || changed.contains(&PersistentApplet::Oath);
+                        let config_changed = changed.contains(&PersistentApplet::Management);
+                        force_fido |= config_changed || changed.contains(&PersistentApplet::Oath);
                         let applet_mutation = ccid.persistence.record_mutations(changed)?;
-                        (replies, applet_mutation, force_fido, fido_mutations)
+                        (
+                            replies,
+                            applet_mutation,
+                            force_fido,
+                            fido_mutations,
+                            config_changed,
+                        )
                     };
                     // The one writer may snapshot CCID as well as FIDO. Wait or
                     // force durability only after releasing both runtime locks.
@@ -581,6 +656,9 @@ fn serve_ccid(
                     ccid.persistence.check_health()?;
                     for reply in replies {
                         queue_ccid_reply(&replies_out, reply)?;
+                    }
+                    if config_changed {
+                        let _ = notifications.send(SlotEvent::Settings);
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -599,6 +677,7 @@ fn serve_hid(
     runtime: HidRuntime,
 ) -> io::Result<()> {
     let HidRuntime {
+        notifications,
         serial,
         persistence,
         presence,
@@ -796,6 +875,7 @@ fn serve_hid(
                     if ctaphid.take_management_change() {
                         persistence.record_mutations([PersistentApplet::Management])?;
                         persistence.flush()?;
+                        let _ = notifications.send(SlotEvent::Settings);
                     }
                     if let Some(mutation) = mutation {
                         mutation.wait()?;

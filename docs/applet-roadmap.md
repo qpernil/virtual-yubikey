@@ -12,7 +12,7 @@ are independently enabled and published through the ordinary CCID slot path.
 
 The core currently implements:
 
-- Management identity, independent USB application enablement, configuration
+- Management identity, independent USB and NFC application settings, configuration
   locks and shared HID/CCID persistence; see [Management](management.md);
 - U2F registration/authentication/version, wrapped handles, shared HID/CCID
   routing and durable global counters; see [U2F](u2f.md);
@@ -31,11 +31,10 @@ The core currently implements:
 - OpenPGP discovery, PIN lifecycle, persistent keys and certificates, RSA/ECC/
   Ed25519/X25519 operations, touch and factory reset.
 
-Yubico OTP, biometric verification, and NFC transport
-are outside the implemented scope. Management implements identity and capability
-discovery and persistent USB configuration; non-default timeout/device-flag
-behavior and physical interface reconfiguration are unsupported. Applet-specific gaps are listed below
-and in the PIV, OpenPGP, and GlobalPlatform guides.
+Yubico OTP, biometric verification, NFC transport and physical USB interface
+reconfiguration are outside the implemented scope. Management exposes NFC
+configuration over USB. See [Management](management.md) for which timeout
+and device flag settings affect the worker.
 
 The active priorities are:
 
@@ -48,6 +47,70 @@ The active priorities are:
 
 HID support is added when an applet or real client requires it. CCID remains the
 primary transport for PIV, OATH, YubiHSM Auth, Issuer SD, and OpenPGP.
+
+## Future extension — virtual NFC reader over PC/SC
+
+Offer a mode in which the host sees a contactless PC/SC reader with the
+virtual YubiKey presented to it. Keep the existing direct USB device mode.
+Reuse the same logical key, serial number, credentials, counters and applet
+implementations. Model a tap and removal independently of attaching or
+detaching the reader. This would let host software exercise its NFC path
+without a radio.
+
+Before deciding which behavior to share, compare the same operations over
+USB and a physical NFC reader with matching YubiKey firmware.
+
+- Check how clients identify the reader and card from PC/SC attributes and
+  the ATR, and compare APDU length limits, chaining and CTAP keepalives.
+- Apply the NFC application mask and restriction state to the contactless
+  path. Check discovery and SELECT responses, permitted Management writes,
+  PIV contactless access rules and secure messaging requirements.
+- Determine when presenting the key satisfies user presence, which operations
+  still require touch or a PIN, and what happens to authorization, touch
+  caches and secure channels on removal and re-presentation.
+- Distinguish reader power, the card entering the RF field and USB power to
+  the key. Attaching a USB reader alone should not clear the key's NFC
+  restriction.
+
+Use a physical NFC reader and a test YubiKey for the reference runs. Record
+the reader model, ATR, firmware and tool versions. List readers with
+`ykman list --readers`. Use `ykman --reader "<reader>"` with `info`,
+`config nfc --list`, `openpgp info`, `piv info` and `fido info`. Compare with explicit
+USB selection by serial. Include Yubico Authenticator and YubiKit where
+available, distinguishing client-side filtering from card responses.
+
+In YubiKey Manager 5.9.2, the [PC/SC adapter](https://github.com/Yubico/yubikey-manager/blob/5.9.2/ykman/pcsc/__init__.py)
+uses the reader name for device discovery and the ATR for the open connection.
+Both need to indicate contactless operation. The [restriction check](https://github.com/Yubico/yubikey-manager/blob/5.9.2/ykman/util.py)
+reads an NDEF record. Check what a restricted key exposes before modeling that
+case as a missing card or an applet error.
+
+### APDU limits to qualify
+
+[YubiKit 5.9.2](https://github.com/Yubico/yubikey-manager/blob/5.9.2/yubikit/core/smartcard/__init__.py)
+selects short APDUs for NFC. For firmware 5.8.0 its USB extended formatter
+allows up to 3,062 bytes **including** APDU framing. An in-memory OpenPGP
+PUT DATA and GET DATA check with the same core and both client transport
+settings round-tripped 254, 255, 256 and 512 bytes. For the 512-byte write
+USB sent one 519-byte command. NFC sent three commands with 255, 255 and 2
+data bytes, setting the CLA chaining bit on the first two. Both clients
+read two 256-byte chunks using status `6100` and GET RESPONSE.
+
+Those measurements describe client framing. Measure the reader and card
+limits separately before imposing a transport limit in the emulator.
+
+- Record PC/SC maximum input and maximum APDU data properties, advertised
+  card capabilities, and actual command and response lengths. Test short and
+  extended encodings around the boundaries, including short `Le=00`, with
+  and without secure messaging. Distinguish a local rejection, a reader
+  error and a card status word.
+- Check short command chaining, `61xx` continuation, applet-specific response
+  commands and cancellation on removal. Compare the [YubiKit CTAP adapter](https://github.com/Yubico/yubikey-manager/blob/5.9.2/yubikit/core/fido.py)
+  handling of `9100` keepalives and NFCCTAP_GETRESPONSE with the physical key.
+
+Verify both modes with the same host workflows and keep transport-specific
+differences explicit in tests. Advertising NFC settings alone does not
+exercise the contactless path.
 
 ## Integration pattern
 

@@ -409,6 +409,12 @@ impl DeviceProfile {
         self.applets.usb_capabilities()
     }
 
+    /// Management models NFC application settings over USB. CCID is a USB
+    /// interface bit, not a contactless application.
+    pub const fn nfc_supported_capabilities(&self) -> u16 {
+        self.applets.usb_capabilities() & !CAPABILITY_CCID
+    }
+
     /// Factory enablement. The shared Management handle owns runtime USB settings.
     pub const fn usb_enabled_capabilities(&self) -> u16 {
         self.applets.usb_capabilities()
@@ -1121,6 +1127,7 @@ impl VirtualYubiKey {
     }
 
     pub fn power_on(&mut self) {
+        self.management.usb_power_on();
         self.reset();
         self.fido.power_cycle();
     }

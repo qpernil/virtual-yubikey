@@ -53,6 +53,10 @@ impl Card {
         self.device.take_persistent_applets()
     }
 
+    pub(crate) fn management(&self) -> virtual_yubikey_core::Management {
+        self.device.management()
+    }
+
     pub(crate) fn reset(&mut self) {
         self.device.reset();
         diagnostics::log(

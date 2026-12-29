@@ -1,4 +1,4 @@
-//! USB CCID message framing and the permanently inserted mock smart card.
+//! USB CCID message framing and the virtual smart-card slot.
 
 use crate::diagnostics::{self, Level};
 use crate::keepalive;
@@ -28,6 +28,7 @@ const STATUS_COMMAND_FAILED: u8 = 0x40;
 const STATUS_COMMAND_TIME_EXTENSION: u8 = 0x80;
 const STATUS_ICC_ACTIVE: u8 = 0x00;
 const STATUS_ICC_INACTIVE: u8 = 0x01;
+const STATUS_ICC_ABSENT: u8 = 0x02;
 const ERROR_COMMAND_NOT_SUPPORTED: u8 = 0x00;
 const ERROR_BAD_LENGTH: u8 = 0x01;
 const ERROR_SLOT_NOT_EXIST: u8 = 0x05;
@@ -49,6 +50,9 @@ type FidoHandler<'a> = dyn FnMut(virtual_yubikey_core::FidoProtocol, &[u8]) -> V
 
 pub(crate) struct Device {
     active: bool,
+    present: bool,
+    touch_eject: bool,
+    last_activity: Instant,
     card: Card,
     buffered: Vec<u8>,
     chained_command: Vec<u8>,
@@ -69,6 +73,9 @@ impl Device {
     fn with_card(card: Card) -> Self {
         Self {
             active: false,
+            present: true,
+            touch_eject: false,
+            last_activity: Instant::now(),
             card,
             buffered: Vec::new(),
             chained_command: Vec::new(),
@@ -105,9 +112,55 @@ impl Device {
 
     /// Only a new USB generation discards incomplete transport frames.
     /// A CCID power command can share a transfer with the next command.
-    pub(crate) fn power_cycle(&mut self) {
+    pub(crate) fn power_cycle(&mut self) -> io::Result<()> {
         self.buffered.clear();
+        self.card.management().usb_power_on();
         self.set_powered(false);
+        self.touch_eject = self.eject_timeout()?.is_some();
+        self.present = !self.touch_eject;
+        Ok(())
+    }
+
+    fn eject_timeout(&self) -> io::Result<Option<u16>> {
+        self.card
+            .management()
+            .ccid_touch_eject()
+            .map_err(|_| io::Error::other("Management state lock poisoned"))
+    }
+
+    /// Reconcile configuration, button and inactivity events under the same
+    /// lock as APDU execution. Only completed transfers count as activity.
+    pub(crate) fn update_slot(
+        &mut self,
+        touch: bool,
+        now: Instant,
+    ) -> io::Result<(bool, Option<Duration>)> {
+        let timeout = self.eject_timeout()?;
+        let enabled = timeout.is_some();
+        let mut present = self.present;
+        if enabled != self.touch_eject {
+            self.touch_eject = enabled;
+            present = !enabled;
+        }
+        if enabled && touch {
+            present = !present;
+            self.last_activity = now;
+        }
+        let mut remaining = None;
+        if present && let Some(seconds @ 1..) = timeout {
+            let idle = now.saturating_duration_since(self.last_activity);
+            let limit = Duration::from_secs(u64::from(seconds));
+            if idle >= limit {
+                present = false;
+            } else {
+                remaining = Some(limit - idle);
+            }
+        }
+        if self.present != present {
+            self.set_powered(false);
+            self.present = present;
+        }
+        Ok((present, remaining))
     }
 
     /// Read a header packet first, then the exact remaining CCID frame bytes.
@@ -199,6 +252,12 @@ impl Device {
             }
             let message = self.buffered.drain(..total).collect::<Vec<_>>();
             responses.push(self.handle(&message, clock, authorize, fido, send)?);
+            if self.present
+                && message[5] == 0
+                && matches!(message[0], PC_TO_RDR_XFR_BLOCK | PC_TO_RDR_ICC_POWER_ON)
+            {
+                self.last_activity = Instant::now();
+            }
         }
         Ok(responses)
     }
@@ -236,6 +295,9 @@ impl Device {
             ));
         }
 
+        if !self.present && matches!(message_type, PC_TO_RDR_ICC_POWER_ON | PC_TO_RDR_XFR_BLOCK) {
+            return Ok(self.failed(RDR_TO_PC_DATA_BLOCK, slot, sequence, 0xfe, "card_absent"));
+        }
         let reply = match message_type {
             PC_TO_RDR_ICC_POWER_ON => {
                 self.set_powered(true);
@@ -267,7 +329,7 @@ impl Device {
                     RDR_TO_PC_SLOT_STATUS,
                     slot,
                     sequence,
-                    STATUS_ICC_INACTIVE,
+                    self.icc_status(),
                     0,
                     0,
                     &[],
@@ -527,7 +589,9 @@ impl Device {
     }
 
     fn icc_status(&self) -> u8 {
-        if self.active {
+        if !self.present {
+            STATUS_ICC_ABSENT
+        } else if self.active {
             STATUS_ICC_ACTIVE
         } else {
             STATUS_ICC_INACTIVE

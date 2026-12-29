@@ -30,8 +30,8 @@ credential management, resident credentials, and `previewSign`.
 | --- | --- |
 | USB identity | Full-speed (12 Mbit/s) `1050:0406`, manufacturer `Yubico`, product `YubiKey Gadget FIDO+CCID`, `bcdDevice` `0x0580`, no USB serial string |
 | FIDO HID transport | FIDO Alliance HID report descriptor, 64-byte reports, CTAPHID 2, INIT, PING, MSG (U2F), CBOR and CANCEL |
-| CCID transport | Class `0x0b`, T=1, one inserted card, bulk OUT/IN and interrupt IN; routes Management, PIV, OpenPGP, OATH, YubiHSM Auth, Issuer SD, and FIDO2 APDUs |
-| Management | AID `A000000527471117`, firmware 5.8.0, identity, persistent USB application enablement and configuration lock; see [Management](docs/management.md) |
+| CCID transport | Class `0x0b`, T=1, one slot with configurable touch-eject, bulk OUT/IN and interrupt IN; routes Management, PIV, OpenPGP, OATH, YubiHSM Auth, Issuer SD, and FIDO2 APDUs |
+| Management | AID `A000000527471117`, firmware 5.8.0, identity, independent USB and NFC application settings, timeouts, device flags and configuration lock; see [Management](docs/management.md) |
 | PIV | Persistent objects, PIN/PUK and management authentication, RSA, NIST EC, Ed25519, X25519, ML-DSA, ML-KEM, and concrete hybrid PQ/T KEM operations |
 | YubiHSM Auth | Persistent symmetric and P-256 credentials, management and credential retry counters, touch policy, SCP03 session-key derivation, and asymmetric SCP11 authentication |
 | OATH | Persistent HOTP/TOTP with SHA1/SHA256/SHA512, application password authentication, touch, continuation and SCP; see [YKOATH](docs/oath.md) |
@@ -45,9 +45,9 @@ credential management, resident credentials, and `previewSign`.
 
 The implemented applets share one logical device across USB and embedded
 forms. Yubico OTP, biometric verification, and NFC
-transport are not implemented. Management supplies identity and capability
-discovery, persistent USB application enablement and a configuration lock; see
-[Management configuration](docs/management.md). Applet-specific
+transport are not implemented. [Management](docs/management.md) supplies
+identity and capability discovery, persistent USB and NFC application settings
+and a configuration lock. Applet-specific
 compatibility gaps are documented in the linked applet guides.
 
 ### USB identity
@@ -55,10 +55,11 @@ compatibility gaps are documented in the linked applet guides.
 The development profile uses the USB VID/PID and naming pattern of a YubiKey 5
 for host-tool compatibility. The manufacturer and product strings produce the
 PC/SC reader name `Yubico YubiKey Gadget FIDO+CCID`. Its `Yubico YubiKey` prefix
-lets public tools classify CCID as USB rather than NFC; `Gadget` distinguishes
-the virtual reader. Stock Yubico Authenticator derives its visible model name
-from the compatibility identity and Management response, so it may display
-`YubiKey 5A`.
+lets public tools identify the USB connection. `Gadget` distinguishes
+the virtual reader. YubiKit 5.9.2 identifies the device as `YubiKey 5 NFC`
+from its Management capabilities. NFC settings are testable over USB.
+A [virtual contactless reader](docs/applet-roadmap.md#future-extension--virtual-nfc-reader-over-pcsc)
+is a future extension.
 
 Implementation provenance and public sources are recorded in
 [`PROVENANCE.md`](PROVENANCE.md). Dependency and trademark notices are in

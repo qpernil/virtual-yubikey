@@ -410,7 +410,10 @@ ykman or yubico-piv-tool
 
 This middleware provides discovery, reader naming, card insertion state,
 transactions, and multi-application arbitration. The Pi looks like a CCID
-reader containing one permanently inserted smart card.
+reader with one slot. The card is inserted by default. In
+[CCID touch-eject mode](management.md#ccid-touch-eject) the interrupt
+endpoint reports insertion (`50 03`) and removal (`50 02`), independently
+of USB attachment.
 
 The shared FIDO AID routes U2F APDUs and CTAP2 CBOR APDUs to the same persistent authenticator used by
 the HID interface. One worker-wide operation lock covers touch authorization,
@@ -486,11 +489,15 @@ one-byte touch command as the local helper, but the destination datagram socket
 exists only for the lifetime of the current applet presence wait. Closing a
 wait destroys its socket and queued datagrams. Presses made while idle or while
 a previous request was active cannot supply an event to a later blocking wait.
+When the wait socket is absent, the worker routes a joystick press to the
+CCID slot for optional touch-eject. A touch delivered to a waiting applet
+never toggles the slot. KEY3 still controls the whole USB device.
 U2F uses GPIO line-value reads independently of these edge notifications: a held
 button can satisfy a U2F call, but a press released before that call cannot.
 
-PIV reports `Always` or `Cached` requirements from the transport-neutral core.
-Its applet-local presence client owns the monotonic 15-second cache. The CCID
+PIV and OpenPGP report `Always` or `Cached` requirements from the logical core.
+PIV owns an applet-local 15-second cache. OpenPGP keeps a separate 15-second
+cache for each key slot. The CCID
 command thread blocks in the shared physical-presence service while its endpoint
 owner continues sending time extensions. FIDO and YubiHSM Auth presence cannot
 populate the PIV cache. A touch-required YubiHSM Auth credential always requests

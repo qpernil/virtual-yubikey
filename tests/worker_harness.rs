@@ -357,3 +357,108 @@ fn configuration_rejection_exits_the_real_worker() {
     assert!(!worker.wait_for_exit().unwrap().success());
     assert!(worker.logs().contains("test rejection"));
 }
+
+fn ccid(worker: &Harness, kind: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(kind, seq, payload))
+        .unwrap();
+    receive_ccid(worker, seq)
+}
+
+fn select_applet(worker: &Harness, seq: u8, aid: &[u8]) {
+    let select = [vec![0, 0xa4, 4, 0, aid.len() as u8], aid.to_vec()].concat();
+    assert!(ccid(worker, 0x6f, seq, &select).ends_with(&[0x90, 0]));
+}
+
+#[test]
+fn nfc_configuration_is_shared_but_restriction_ends_at_usb_reinsertion() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    let channel = init(&worker);
+    let write = [11, 0x0e, 2, 0, 0x10, 0x17, 1, 1, 6, 2, 0, 10];
+    assert!(hid(&worker, channel, 0x43, &write).is_empty());
+    let info = hid(&worker, channel, 0x42, &[0]);
+    assert!(info.ends_with(&[0x0e, 2, 0, 0x10, 0x17, 1, 1]));
+    assert!(info.windows(4).any(|v| v == [6, 2, 0, 10]));
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    let response = ccid(&worker, 0x6f, 3, &[0, 0x1d, 0, 0, 0]);
+    assert_eq!(&response[10..response.len() - 2], info);
+    eject(&mut worker);
+    reinsert(&mut worker);
+    let mut expected = info;
+    *expected.last_mut().unwrap() = 0;
+    assert_eq!(hid(&worker, init(&worker), 0x42, &[0]), expected);
+    worker.shutdown().unwrap();
+    let worker = ready(&directory);
+    assert_eq!(hid(&worker, init(&worker), 0x42, &[0]), expected);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn touch_eject_distinguishes_idle_button_from_applet_presence_and_times_out() {
+    let directory = TestDirectory::new().unwrap();
+    let worker = ready(&directory);
+    let channel = init(&worker);
+    let slot = worker.endpoint(0x82).unwrap();
+    let press = || {
+        worker.set_input("touch-button", true).unwrap();
+        worker.set_input("touch-button", false).unwrap();
+    };
+    // Enabling touch-eject while FIDO is enabled leaves the card inserted.
+    assert!(hid(&worker, channel, 0x43, &[3, 8, 1, 0x80]).is_empty());
+    assert_eq!(ccid(&worker, 0x62, 1, &[])[7], 0);
+    select_applet(&worker, 2, &virtual_yubikey_core::MANAGEMENT_AID);
+    // Only OATH and the administrative path remain accessible.
+    assert!(ccid(&worker, 0x6f, 3, &[0, 0x1c, 0, 0, 5, 4, 3, 2, 0, 0x20]).ends_with(&[0x90, 0]));
+    assert_eq!(slot.receive().unwrap(), [0x50, 2]);
+    assert_eq!(ccid(&worker, 0x65, 4, &[])[7], 2);
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(0x62, 5, &[]))
+        .unwrap();
+    assert_eq!(
+        worker.endpoint(CCID_IN).unwrap().receive().unwrap()[7],
+        0x42
+    );
+    press();
+    assert_eq!(slot.receive().unwrap(), [0x50, 3]);
+    assert_eq!(ccid(&worker, 0x65, 6, &[])[7], 1);
+    ccid(&worker, 0x62, 7, &[]);
+    select_applet(&worker, 8, &virtual_yubikey_core::OATH_AID);
+    let put = [
+        &[0, 1, 0, 0, 29, 0x71, 1, b't', 0x73, 22, 0x11, 6][..],
+        b"12345678901234567890",
+        &[0x78, 2],
+    ]
+    .concat();
+    assert!(ccid(&worker, 0x6f, 9, &put).ends_with(&[0x90, 0]));
+    let calculate = [0, 0xa2, 0, 1, 5, 0x71, 1, b't', 0x74, 0];
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(0x6f, 10, &calculate))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !directory.runtime().join("touch.sock").exists() {
+        assert!(Instant::now() < deadline, "{}", worker.logs());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    press();
+    assert!(receive_ccid(&worker, 10).ends_with(&[0x90, 0]));
+    assert_eq!(ccid(&worker, 0x65, 11, &[])[7], 0);
+    press();
+    assert_eq!(slot.receive().unwrap(), [0x50, 2]);
+    assert!(hid(&worker, channel, 0x43, &[4, 6, 2, 0, 1]).is_empty());
+    press();
+    assert_eq!(slot.receive().unwrap(), [0x50, 3]);
+    let started = Instant::now();
+    assert_eq!(slot.receive().unwrap(), [0x50, 2]);
+    assert!(started.elapsed() >= Duration::from_millis(800));
+    assert!(hid(&worker, channel, 0x43, &[3, 8, 1, 0]).is_empty());
+    assert_eq!(slot.receive().unwrap(), [0x50, 3]);
+    worker.shutdown().unwrap();
+}

@@ -160,7 +160,7 @@ fn profiles_can_install_either_protocol_without_the_other() {
     }
 }
 #[test]
-fn malformed_tlvs_and_unsupported_settings_are_atomic_and_nfc_is_absent() {
+fn malformed_tlvs_and_unsupported_settings_are_atomic() {
     let management = Management::new(DeviceProfile::yubikey_5_8_ccid(42));
     let original = management.persistent_state().unwrap();
     for broken in [
@@ -169,9 +169,13 @@ fn malformed_tlvs_and_unsupported_settings_are_atomic_and_nfc_is_absent() {
         vec![2, 3, 2],
         vec![3, 3, 1, 2],
         config(&[(3, &[0, 2]), (3, &[2, 0])]),
-        config(&[(3, &[0, 2]), (0x0e, &[0, 2])]),
-        config(&[(6, &[0, 1])]),
-        config(&[(8, &[0x80])]),
+        config(&[(3, &[0, 2]), (0x0e, &[0, 2]), (0x0d, &[0, 2])]),
+        config(&[(6, &[1])]),
+        config(&[(7, &[0, 1])]),
+        config(&[(8, &[0x81])]),
+        config(&[(0x0e, &[2])]),
+        config(&[(0x17, &[0])]),
+        config(&[(0x17, &[1]), (6, &[0, 10]), (6, &[0, 11])]),
         config(&[(12, &[1])]),
     ] {
         assert_eq!(management.write_config(&broken), Err(0x6a80));
@@ -179,8 +183,7 @@ fn malformed_tlvs_and_unsupported_settings_are_atomic_and_nfc_is_absent() {
         assert!(!management.take_persistent_change());
     }
     let info = management.read_config(0).unwrap();
-    assert!(field(&info, 0x0d).is_none());
-    assert!(field(&info, 0x0e).is_none());
+    assert_eq!(field(&info, 0x17), Some(&[0][..]));
     assert_eq!(management.read_config(1), Err(0x6a86));
     set_mask(&management, u16::MAX);
     assert_eq!(
@@ -309,4 +312,99 @@ fn fido_reset_keeps_management_enablement_and_configuration_lock() {
     );
     assert!(!management.u2f_enabled());
     assert!(management.fido2_enabled());
+}
+
+#[test]
+fn settings_and_independent_nfc_mask_are_locked_and_durable() {
+    let profile = DeviceProfile::yubikey_5_8_ccid(42);
+    let mut device = VirtualYubiKey::new(profile.clone());
+    let management = device.management();
+    let usb = management.usb_supported_capabilities();
+    let nfc = usb & !CAPABILITY_CCID;
+    let info = management.read_config(0).unwrap();
+    assert_eq!(field(&info, 0x0d), Some(nfc.to_be_bytes().as_slice()));
+    assert_eq!(field(&info, 0x0e), field(&info, 0x0d));
+    let code = [0x55; 16];
+    management.write_config(&config(&[(10, &code)])).unwrap();
+    assert!(management.take_persistent_change());
+    let settings = [
+        (6, &[0x01, 0x02][..]),
+        (7, &[20]),
+        (8, &[0xc0]),
+        (0x0e, &[0, 0]),
+        (0x17, &[1]),
+    ];
+    assert_eq!(management.write_config(&config(&settings)), Err(0x6982));
+    assert!(!management.take_persistent_change());
+    let mut transaction = settings.to_vec();
+    transaction.push((11, &code));
+    select(&mut device, &MANAGEMENT_AID);
+    assert_eq!(
+        device.transmit(&apdu(0, 0x1c, 0, &config(&transaction))),
+        [0x90, 0]
+    );
+    assert!(management.take_persistent_change());
+    assert_eq!(management.usb_enabled_capabilities(), Ok(usb));
+    assert_eq!(management.ccid_touch_eject(), Ok(None));
+    device.reset();
+    let info = management.read_config(0).unwrap();
+    for (tag, value) in settings {
+        assert_eq!(field(&info, tag), Some(value));
+    }
+    let image = management.persistent_state().unwrap();
+    device.power_off();
+    device.power_on();
+    assert_eq!(
+        field(&management.read_config(0).unwrap(), 0x17),
+        Some(&[0][..])
+    );
+    assert_eq!(management.persistent_state().unwrap(), image);
+    let restored = Management::from_persistent_state(profile, &image).unwrap();
+    assert_eq!(restored.read_config(0), management.read_config(0));
+    assert_eq!(
+        restored.write_config(&config(&[(0x0e, &[0xff, 0xff])])),
+        Err(0x6982)
+    );
+    restored
+        .write_config(&config(&[
+            (11, &code),
+            (0x0e, &[0xff, 0xff]),
+            (3, &[0, 0x10]),
+        ]))
+        .unwrap();
+    assert_eq!(
+        field(&restored.read_config(0).unwrap(), 0x0e),
+        Some(nfc.to_be_bytes().as_slice())
+    );
+    assert_eq!(restored.ccid_touch_eject(), Ok(Some(258)));
+}
+
+#[test]
+fn legacy_settings_migrate_without_losing_lock_or_usb_mask() {
+    let profile = DeviceProfile::yubikey_5_8_ccid(42);
+    let code = [0x31; 16];
+    let mut old = vec![0xa4, 1, 1, 2, 24, 42, 3, 2, 4, 0x58, 32];
+    old.extend_from_slice(&Management::new(profile.clone()).verifier(&code));
+    let restored = Management::from_persistent_state(profile.clone(), &old).unwrap();
+    assert_eq!(
+        restored.usb_enabled_capabilities(),
+        Ok(CAPABILITY_CCID | CAPABILITY_U2F)
+    );
+    let info = restored.read_config(0).unwrap();
+    for tag in [6, 7, 8, 0x0d, 0x0e, 0x17] {
+        assert_eq!(
+            field(&info, tag),
+            field(&profile.management_device_info(0).unwrap(), tag)
+        );
+    }
+    assert_eq!(restored.write_config(&config(&[(7, &[20])])), Err(0x6982));
+    restored
+        .write_config(&config(&[(11, &code), (7, &[20])]))
+        .unwrap();
+    assert!(restored.take_persistent_change());
+    let mut image = restored.persistent_state().unwrap();
+    image[2] = 1;
+    assert!(Management::from_persistent_state(profile.clone(), &image).is_err());
+    old[2] = 2;
+    assert!(Management::from_persistent_state(profile, &old).is_err());
 }

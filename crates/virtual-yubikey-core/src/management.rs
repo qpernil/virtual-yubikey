@@ -7,6 +7,29 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+const FLAG_REMOTE_WAKEUP: u8 = 0x40;
+const FLAG_EJECT: u8 = 0x80;
+const DEVICE_FLAGS: u8 = FLAG_REMOTE_WAKEUP | FLAG_EJECT;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Settings {
+    auto_eject: u16,
+    challenge_response: u8,
+    flags: u8,
+    nfc_enabled: u16,
+}
+
+impl Settings {
+    fn factory(profile: &DeviceProfile) -> Self {
+        Self {
+            auto_eject: 0,
+            challenge_response: 15,
+            flags: 0,
+            nfc_enabled: profile.nfc_supported_capabilities(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Management {
     profile: DeviceProfile,
@@ -15,6 +38,8 @@ pub struct Management {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct State {
     enabled: u16,
+    settings: Settings,
+    nfc_restricted: bool,
     lock_verifier: Option<[u8; 32]>,
     dirty: bool,
     revision: u64,
@@ -56,10 +81,13 @@ impl Management {
     }
     pub fn new(profile: DeviceProfile) -> Self {
         let enabled = profile.usb_supported_capabilities();
+        let settings = Settings::factory(&profile);
         Self {
             profile,
             state: Arc::new(Mutex::new(State {
                 enabled,
+                settings,
+                nfc_restricted: false,
                 lock_verifier: None,
                 dirty: false,
                 revision: 0,
@@ -78,6 +106,23 @@ impl Management {
     pub fn usb_enabled_capabilities(&self) -> Result<u16, u16> {
         Ok(self.lock()?.enabled)
     }
+    /// The restriction lasts until the next USB insertion, independently of
+    /// the persistent NFC application mask and ordinary card resets.
+    pub fn usb_power_on(&self) {
+        if let Ok(mut state) = self.lock() {
+            state.nfc_restricted = false;
+        }
+    }
+
+    /// Some(0) selects manual insertion/ejection without an automatic timeout.
+    pub fn ccid_touch_eject(&self) -> Result<Option<u16>, u16> {
+        let state = self.lock()?;
+        Ok((state.settings.flags & FLAG_EJECT != 0
+            && !state.u2f_enabled()
+            && !state.fido2_enabled())
+        .then_some(state.settings.auto_eject))
+    }
+
     pub fn applet_enabled(&self, applet: Applet) -> bool {
         if !self.profile.applets.contains(applet) {
             return false;
@@ -114,10 +159,19 @@ impl Management {
         push_tlv(&mut body, 3, &state.enabled.to_be_bytes());
         push_tlv(&mut body, 4, &[self.profile.form_factor]);
         push_tlv(&mut body, 5, &self.profile.firmware);
-        push_tlv(&mut body, 6, &[0, 0]);
-        push_tlv(&mut body, 7, &[15]);
-        push_tlv(&mut body, 8, &[0]);
+        push_tlv(&mut body, 6, &state.settings.auto_eject.to_be_bytes());
+        push_tlv(&mut body, 7, &[state.settings.challenge_response]);
+        push_tlv(&mut body, 8, &[state.settings.flags]);
         push_tlv(&mut body, 10, &[u8::from(state.lock_verifier.is_some())]);
+        push_tlv(
+            &mut body,
+            0x0d,
+            &self.profile.nfc_supported_capabilities().to_be_bytes(),
+        );
+        push_tlv(&mut body, 0x0e, &state.settings.nfc_enabled.to_be_bytes());
+        if self.profile.firmware >= [5, 7, 0] {
+            push_tlv(&mut body, 0x17, &[u8::from(state.nfc_restricted)]);
+        }
         let mut response = vec![body.len() as u8];
         response.extend_from_slice(&body);
         Ok(response)
@@ -143,7 +197,8 @@ impl Management {
         let mut seen = [false; 256];
         let mut position = 0;
         let mut reboot = false;
-        let mut enabled = None;
+        let mut state = self.lock()?;
+        let mut updated = state.clone();
         let mut new_lock = None;
         let mut unlock = None;
         while position < body.len() {
@@ -157,26 +212,29 @@ impl Management {
                 return Err(0x6a80);
             }
             match (tag, value) {
-                (3, [hi, lo]) => enabled = Some(u16::from_be_bytes([*hi, *lo])),
+                (3, [hi, lo]) => {
+                    let mask = u16::from_be_bytes([*hi, *lo]);
+                    updated.enabled = (mask | CAPABILITY_CCID) & self.usb_supported_capabilities();
+                }
+                (6, [hi, lo]) => updated.settings.auto_eject = u16::from_be_bytes([*hi, *lo]),
+                (7, [seconds]) => updated.settings.challenge_response = *seconds,
+                (8, [flags]) if flags & !DEVICE_FLAGS == 0 => updated.settings.flags = *flags,
+                (0x0e, [hi, lo]) => {
+                    updated.settings.nfc_enabled =
+                        u16::from_be_bytes([*hi, *lo]) & self.profile.nfc_supported_capabilities();
+                }
+                (0x17, [1]) if self.profile.firmware >= [5, 7, 0] => updated.nfc_restricted = true,
                 (10, code) if code.len() == 16 => new_lock = Some(code),
                 (11, code) if code.len() == 16 => unlock = Some(code),
                 (12, []) => reboot = true, // Settings apply immediately; the published USB personality stays stable.
-                (6, [0, 0]) | (7, [15]) | (8, [0]) => {} // Fixed defaults only; no unsupported behavior is promised.
                 _ => return Err(0x6a80),
             }
         }
-        let mut state = self.lock()?;
         if let Some(verifier) = state.lock_verifier {
             let code = unlock.ok_or(0x6982u16)?;
             if !bool::from(verifier.ct_eq(&self.verifier(code))) {
                 return Err(0x6982);
             }
-        }
-        let mut updated = state.clone();
-        if let Some(mask) = enabled {
-            let supported = self.usb_supported_capabilities();
-            // CCID is a physical capability, not a writable application bit.
-            updated.enabled = (mask & supported & !CAPABILITY_CCID) | (supported & CAPABILITY_CCID);
         }
         if let Some(code) = new_lock {
             updated.lock_verifier = if code == [0; 16] {
@@ -188,7 +246,10 @@ impl Management {
         if updated.enabled != state.enabled || reboot {
             updated.revision = state.revision.checked_add(1).ok_or(0x6f00u16)?;
         }
-        if updated.enabled != state.enabled || updated.lock_verifier != state.lock_verifier {
+        if updated.enabled != state.enabled
+            || updated.lock_verifier != state.lock_verifier
+            || updated.settings != state.settings
+        {
             updated.dirty = true;
         }
         *state = updated;
@@ -202,15 +263,21 @@ impl Management {
         let state = self.lock().map_err(|_| "Management state lock poisoned")?;
         crate::cbor::encode_state(|encoder| {
             encoder
-                .map(4)?
+                .map(5)?
                 .u8(1)?
-                .u8(1)?
+                .u8(2)?
                 .u8(2)?
                 .u32(self.profile.serial)?
                 .u8(3)?
                 .u16(state.enabled)?
                 .u8(4)?
-                .bytes(state.lock_verifier.as_ref().map_or(&[], |v| v.as_slice()))?;
+                .bytes(state.lock_verifier.as_ref().map_or(&[], |v| v.as_slice()))?
+                .u8(5)?
+                .array(4)?
+                .u16(state.settings.auto_eject)?
+                .u8(state.settings.challenge_response)?
+                .u8(state.settings.flags)?
+                .u16(state.settings.nfc_enabled)?;
             Ok(())
         })
     }
@@ -227,6 +294,7 @@ impl Management {
         let mut serial = None;
         let mut enabled = None;
         let mut verifier = None;
+        let mut settings = None;
         for _ in 0..count {
             match decoder.u8().map_err(|_| "invalid Management field")? {
                 1 if version.is_none() => {
@@ -250,15 +318,38 @@ impl Management {
                             .to_vec(),
                     )
                 }
+                5 if settings.is_none() => {
+                    if decoder.array().ok() != Some(Some(4)) {
+                        return Err("invalid Management settings");
+                    }
+                    let auto_eject = decoder.u16().map_err(|_| "invalid auto-eject timeout")?;
+                    let challenge_response = decoder
+                        .u8()
+                        .map_err(|_| "invalid challenge-response timeout")?;
+                    let flags = decoder.u8().map_err(|_| "invalid device flags")?;
+                    if flags & !DEVICE_FLAGS != 0 {
+                        return Err("unsupported device flags");
+                    }
+                    let nfc_enabled = decoder.u16().map_err(|_| "invalid NFC mask")?
+                        & profile.nfc_supported_capabilities();
+                    settings = Some(Settings {
+                        auto_eject,
+                        challenge_response,
+                        flags,
+                        nfc_enabled,
+                    });
+                }
                 _ => return Err("unknown or duplicate Management field"),
             }
         }
-        if decoder.position() != encoded.len()
-            || version != Some(1)
-            || serial != Some(profile.serial)
-        {
+        if decoder.position() != encoded.len() || serial != Some(profile.serial) {
             return Err("invalid Management identity or version");
         }
+        let settings = match (version, settings) {
+            (Some(1), None) => Settings::factory(&profile),
+            (Some(2), Some(settings)) => settings,
+            _ => return Err("invalid Management settings or version"),
+        };
         let mask = enabled.ok_or("missing Management capabilities")?;
         let verifier = match verifier.ok_or("missing Management lock")?.as_slice() {
             [] => None,
@@ -269,7 +360,9 @@ impl Management {
         Ok(Self {
             profile,
             state: Arc::new(Mutex::new(State {
-                enabled: (mask & supported & !CAPABILITY_CCID) | (supported & CAPABILITY_CCID),
+                enabled: (mask | CAPABILITY_CCID) & supported,
+                settings,
+                nfc_restricted: false,
                 lock_verifier: verifier,
                 dirty: false,
                 revision: 0,

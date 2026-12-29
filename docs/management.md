@@ -1,11 +1,12 @@
-# USB application configuration
+# Device configuration over USB
 
 Hostnames and device/account identifiers below are illustrative; replace them with your own configured values.
 
-Management exposes separate supported and enabled USB capability masks. The
-profile's installed applets determine the immutable supported mask. The enabled
-mask is persistent, starts with all supported applications enabled, and can be
-changed with Yubico's ordinary device-configuration protocol.
+Management exposes independent USB and NFC application masks. Installed
+applets determine the supported capabilities. Each transport starts with
+all its supported applications enabled. Both masks are configurable over
+USB. Only the USB mask controls live connections. The NFC fields model
+configuration for host tools without providing a contactless transport.
 
 U2F (`0002`) and FIDO2/CTAP2 (`0200`) are independently configurable. The
 transport-neutral profile also has separate `u2f` and `fido2` installation flags.
@@ -41,8 +42,8 @@ before its next enabled operation. Disabling U2F does not reset its global count
 
 Both transports use the same one-byte total length followed by one-byte-tag,
 one-byte-length TLVs. Page zero reports serial, firmware, form factor, supported
-and enabled USB capabilities, fixed timeout/device-flag defaults, and configuration
-lock status. Other pages are rejected. Writes accept these settings:
+and enabled USB and NFC capabilities, timeouts, device flags, NFC restriction
+and lock status. Other pages are rejected. The writable fields are listed below.
 
 | Tag | Value | Behavior |
 | --- | --- | --- |
@@ -50,7 +51,11 @@ lock status. Other pages are rejected. Writes accept these settings:
 | `0A` | 16-byte code | Set the configuration lock; all-zero code removes it |
 | `0B` | 16-byte code | Authorize this transaction with the existing lock code |
 | `0C` | Empty | Accept the client's reboot hint and invalidate connection authorization |
-| `06`, `07`, `08` | `0000`, `0F`, `00`, respectively | Accept the fixed defaults only |
+| `06` | Two-byte big-endian seconds | CCID auto-eject timeout, default 0 (disabled) |
+| `07` | One byte, seconds | OTP challenge-response timeout, default 15 |
+| `08` | One byte | USB remote wakeup (`40`) and touch-eject (`80`), default 0 |
+| `0E` | Two-byte big-endian mask | Replace enabled NFC applications, including zero to disable all |
+| `17` | `01` | Restrict NFC until the next USB insertion, firmware 5.7 or later |
 
 Malformed, duplicate, unknown or unsupported settings fail atomically. A locked
 configuration requires its correct unlock code in the same write transaction,
@@ -84,10 +89,49 @@ Disabling OATH makes the application unavailable to the host; re-enabling it
 restores access to the same six persistent smoke credentials. The enabled mask
 also survives worker restart. See [OATH qualification](oath.md#verification-and-limits).
 
+## NFC settings
+
+The default profile identifies as a YubiKey 5 NFC in YubiKit 5.9.2.
+Tag `0D` reports the installed application bits without the USB CCID bit.
+Unsupported bits in tag `0E` are masked out. The restriction flag is
+independent of the enabled mask and survives CCID power commands, applet
+selection, suspend and resume. A new USB generation or a newly loaded
+device starts unrestricted. A client reboot hint alone does not clear it.
+
+```sh
+ykman --device 12345678 config nfc --list
+ykman --device 12345678 config nfc --disable PIV --force
+ykman --device 12345678 config nfc --enable PIV --force
+ykman --device 12345678 config nfc --restrict --force
+```
+
+These commands exercise configuration, including lock enforcement. See the
+[virtual NFC reader proposal](applet-roadmap.md#future-extension--virtual-nfc-reader-over-pcsc)
+for contactless qualification.
+
+## CCID touch-eject
+
+The worker applies touch-eject only when both USB FIDO protocols are disabled.
+In this mode the card starts absent. Press the joystick center to insert it
+or eject it again. A press consumed by an applet presence prompt does not
+toggle the slot. KEY3 controls the entire USB device independently.
+
+A nonzero auto-eject timeout starts at card insertion. Power-on and completed
+CCID transfers restart the inactivity interval. Slot-status polls do not.
+Ejection clears volatile card authorization and pending APDU state. Re-enabling
+a USB FIDO protocol or disabling touch-eject restores normal card presence.
+The HID Management path remains available while the slot is empty.
+
+The worker stores the OTP timeout and remote-wakeup flag for readback.
+It has no OTP challenge-response application and does not signal USB remote
+wakeup. Neither setting changes applet touch deadlines.
+
 ## Persistence and transport limits
 
-`management-<serial>.cbor` stores the USB enabled mask and configuration-lock
-verifier in schema version 1. Missing files initialize with factory enablement
+`management-<serial>.cbor` schema version 2 stores both enabled masks, the
+timeouts, device flags and configuration-lock verifier. Version 1 retains
+its USB mask and lock and uses factory defaults for the other fields.
+Missing files initialize with factory enablement
 only after existing applet records validate. Whole-device schema version 3
 includes Management state; versions 1–2 migrate with factory enablement and
 preserve existing applet images. USB and embedded hosts force configuration
@@ -98,12 +142,17 @@ Settings apply immediately to subsequent requests. The USB worker retains its
 supervisor-published HID/CCID personality rather than disconnecting or changing
 interface descriptors. The reboot hint clears connection authorization but does
 not physically detach the device or open a new FIDO authenticator-reset window.
-Management remains reachable when both FIDO protocols are disabled. Non-default
-CCID auto-ejection, OTP challenge-response timeouts and USB device flags are
-unsupported and rejected. The emulator has no NFC transport: it advertises no
-NFC capability tags and rejects NFC configuration writes.
+Management remains reachable when both FIDO protocols are disabled.
 
 ## Verification
+
+The process harness exercises HID and CCID readback, NFC restriction across
+reinsertion, persistent settings across restart, manual and automatic card
+ejection and applet touch priority. YubiKey Manager 5.9.2 with an in-memory
+smart-card connection identified the model as YubiKey 5 NFC, accepted all
+three USB settings, and listed, disabled and re-enabled PIV over NFC while
+USB PIV stayed enabled. After `config nfc --restrict`, `info` reported NFC
+as restricted.
 
 Tests cover all four U2F/FIDO2 combinations, installation masks, live HID INIT
 and command routing, identical HID/CCID reports, preservation of a registered
@@ -117,6 +166,7 @@ handle after re-enabling it.
 
 References:
 
+- [Device flag activation conditions](https://docs.yubico.com/yesdk/yubikey-api/Yubico.YubiKey.DeviceFlags.html)
 - [Yubico device configuration reference](https://developers.yubico.com/yubikey-manager/Config_Reference.html)
 - [Yubico ManagementSession implementation](https://developers.yubico.com/yubikey-manager/API_Documentation/_modules/yubikit/management.html)
 - [ykman config commands](https://docs.yubico.com/software/yubikey/tools/ykman/Config_Commands.html)

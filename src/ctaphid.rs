@@ -406,7 +406,9 @@ mod tests {
             |_, _| unreachable!(),
         );
         assert_eq!(response[0][4], 0xc2);
-        assert_eq!(response[0][7], 35);
+        let info = device.management.read_config(0).unwrap();
+        assert_eq!(&response[0][7..7 + info.len()], info);
+        assert_eq!(usize::from(response[0][7]), info.len() - 1);
         assert!(
             response[0]
                 .windows(6)

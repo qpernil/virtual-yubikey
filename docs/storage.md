@@ -20,13 +20,14 @@ For serial `12345678`, every host uses these files in its selected directory:
 | `oath-12345678.cbor` | Credentials, application ID/access key, HOTP counters and increasing TOTP challenges |
 | `hsmauth-12345678.cbor` | HSM Auth credentials and management policy |
 | `security-domain-12345678.cbor` | SCP keys, certificates, trust policy and attempt budgets |
-| `management-12345678.cbor` | Enabled USB application mask and configuration-lock verifier |
+| `management-12345678.cbor` | USB and NFC enabled masks, timeouts, device flags and configuration-lock verifier |
 | `yubikey-12345678.lock` | Exclusive process ownership; not applet state |
 
 Each file uses its applet's versioned CBOR codec. Transport selection, applet
 selection, login authorization, presence grants and secure-channel sessions
 are transient. Installed applets and device profile remain host configuration;
-USB application enablement is persistent Management state.
+USB and NFC application enablement persist independently. The temporary NFC
+restriction ends on USB insertion. See [Management](management.md).
 Disabled applets retain their stored state. To reuse the directory in another
 host, stop its owner and configure the same serial and compatible profile in
 the new host. The directory may be relocated without conversion.
