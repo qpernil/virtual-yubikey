@@ -8,7 +8,7 @@ CCID. Embedded virtual YubiKeys install it when their `applets` allowlist includ
 ## Commands and algorithms
 
 The applet supports application discovery (`6E`, AID, capabilities, key status,
-algorithm information), GET DATA, GET DATA ODD, GET NEXT DATA, SELECT DATA,
+algorithm information), GET DATA, GET NEXT DATA, SELECT DATA,
 PUT DATA, extended-header-list private-key import, VERIFY, CHANGE REFERENCE
 DATA, RESET RETRY COUNTER, GENERATE ASYMMETRIC KEY PAIR, PSO signature and
 decipher, INTERNAL AUTHENTICATE, MANAGE SECURITY ENVIRONMENT, GET CHALLENGE,
@@ -31,10 +31,11 @@ SDK allowlists can impose different limits.
 RSA attributes advertise the 17 significant bits of public exponent 65537.
 For RSA 2048 the six bytes are `01 08 00 00 11 00`. The applet accepts both
 17-bit and 32-bit exponent lengths in `C1`, `C2` and `C3` and reports 17 bits
-in both slot readback and `FA`. It normalizes writes and saved attributes before
-comparing them. An equivalent write preserves the key, certificate and signature
-counter. Changing the modulus size clears the slot, which allows YubiKit to
-delete a key by selecting RSA 4096 and then RSA 2048.
+in both the application template (`6E/73`) and `FA`. It normalizes writes and
+saved attributes before comparing them. An equivalent write preserves the
+key, certificate and signature counter. Changing the modulus size clears the
+slot, which allows YubiKit to delete a key by selecting RSA 4096 and then
+RSA 2048.
 
 RSA import uses the standard `e,p,q` format. The applet strips leading zero
 octets from unsigned big-endian components before validation. The exponent
@@ -49,13 +50,32 @@ signature), optional touch policy, fingerprint and generation-time metadata.
 Private-use data objects enforce their documented user/admin access conditions.
 PINs, resetting codes and private keys cannot be read through GET DATA.
 
-The language preference uses tag `5F2D` for both direct access and the
-cardholder template (`65`). After PW3 verification, `00 DA 5F 2D 02 64 65`
-stores `de` and `00 CA 5F 2D 00` returns `64 65 90 00`.
+### Reading fields from templates
+
+As on the YubiKey 5C Nano with firmware 5.7.4, direct GET DATA for the
+following fields returns `6B00`. GET DATA ODD (`CB`) returns `6D00`.
+
+| GET DATA tag | Fields to read from its TLV response |
+| --- | --- |
+| `65` | Name (`5B`), language (`5F2D`) and sex (`5F35`) |
+| `6E` | Within `73`, capabilities (`C0`), algorithm attributes (`C1`–`C3`), fingerprints (`C5`, `C6`) and generation times (`CD`) |
+| `7A` | Signature counter (`93`) |
+
+Read individual fingerprints and timestamps from the corresponding aggregate
+in slot order. Password status (`C4`), touch policies (`D6`–`D8`), key status
+(`DE`), login (`5E`) and URL (`5F50`) also support direct reads.
+
+The default cardholder template contains an empty name and language and
+the unspecified sex marker `9`. After PW3 verification, `00 DA 5F 2D 02 64 65`
+stores `de`. The applet accepts up to eight bytes, including odd lengths.
+An empty write clears the value and leaves `5F 2D 00` in `65`. An oversized
+write returns `6A80` without changing it.
+
 [YubiKit 5.9.2](https://github.com/Yubico/yubikey-manager/blob/5.9.2/yubikit/openpgp.py)
-uses `EF2D` in `DO.LANGUAGE`, which also affects its template parser.
-Use the [OpenPGP card specification](https://gnupg.org/ftp/specs/OpenPGP-smart-card-application-3.4.pdf#page=27)
-tag directly with that client version.
+uses `EF2D` in `DO.LANGUAGE` and its template parser. Reads and authorized writes
+of `EF2D` return `6B00`. With this client, write the
+[standard tag](https://gnupg.org/ftp/specs/OpenPGP-smart-card-application-3.4.pdf#page=27)
+`5F2D` by APDU and extract it from `00 CA 00 65 00`.
 
 ## Authentication and reset
 
@@ -92,8 +112,9 @@ the policy, generating or importing a key, resetting the connection or
 restoring saved state clears the cached grant. Clients without a presence
 source cannot grant a required touch.
 
-Fixed policies cannot be changed while the key remains. Deleting the key
-by changing its algorithm attributes resets the slot policy to Off.
+Fixed and Cached-Fixed return `6600` for policy rewrites, including identical
+values on an empty slot. Deleting the key by changing its algorithm
+attributes resets the slot policy to Off.
 Equivalent attributes preserve the key and policy. OpenPGP factory reset
 also clears the policies.
 
@@ -110,6 +131,7 @@ The `pkcs11rs` client preserves its existing restrictions against potentially
 key-destructive administrative commands. Provisioning tests use only isolated
 virtual devices.
 
+GET DATA `F9` reports a disabled PIN KDF (`81 01 00`).
 Optional OpenPGP KDF configuration, AES PSO, PIN-block format 2, application-
 specific secure messaging and Yubico OpenPGP attestation are not advertised.
 GlobalPlatform SCP03/SCP11 protection remains available through the shared card

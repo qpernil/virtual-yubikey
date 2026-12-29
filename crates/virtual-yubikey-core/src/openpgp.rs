@@ -17,7 +17,6 @@ const VERIFY: u8 = yubikey_apdu::openpgp::VERIFY.ins;
 const CHANGE_REFERENCE: u8 = yubikey_apdu::openpgp::CHANGE_REFERENCE.ins;
 const RESET_RETRY: u8 = yubikey_apdu::openpgp::RESET_RETRY.ins;
 const GET_DATA: u8 = yubikey_apdu::openpgp::GET_DATA.ins;
-const GET_DATA_ODD: u8 = yubikey_apdu::openpgp::GET_DATA_ODD.ins;
 const GET_NEXT_DATA: u8 = yubikey_apdu::openpgp::GET_NEXT_DATA.ins;
 const SELECT_DATA: u8 = yubikey_apdu::openpgp::SELECT_DATA.ins;
 const PUT_DATA: u8 = yubikey_apdu::openpgp::PUT_DATA.ins;
@@ -445,7 +444,15 @@ impl OpenPgp {
         self.persistent_change = true;
         Ok(vec![])
     }
-    fn get(&mut self, tag: u16) -> Result<Vec<u8>> {
+    fn get(&self, tag: u16) -> Result<Vec<u8>> {
+        // These fields are read through 65, 7A or 6E/73, even when PUT DATA
+        // accepts the individual tag.
+        match tag {
+            0x5b | 0x5f2d | 0x5f35 | 0x93 | 0xc0..=0xc3 | 0xc5..=0xd0 => Err(0x6b00),
+            _ => self.object_value(tag),
+        }
+    }
+    fn object_value(&self, tag: u16) -> Result<Vec<u8>> {
         match tag {
             0x4f => Ok(self.aid()),
             0x5f52 => Ok(vec![0, 0x31, 0xc5, 0x73, 0xc0, 1, 0x80, 5, 0x90, 0]),
@@ -457,19 +464,19 @@ impl OpenPgp {
             0x65 => {
                 let mut body = vec![];
                 for tag in [0x5b, 0x5f2d, 0x5f35] {
-                    body.extend(tlv(tag, &self.get(tag)?));
+                    body.extend(tlv(tag, &self.object_value(tag)?));
                 }
                 Ok(tlv(0x65, &body))
             }
             0x6e => {
                 let mut body = tlv(0x4f, &self.aid());
-                body.extend(tlv(0x5f52, &self.get(0x5f52)?));
-                body.extend(tlv(0x7f66, &self.get(0x7f66)?));
+                body.extend(tlv(0x5f52, &self.object_value(0x5f52)?));
+                body.extend(tlv(0x7f66, &self.object_value(0x7f66)?));
                 let mut discretionary = vec![];
                 for tag in [
                     0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xcd, 0xde, 0xd6, 0xd7, 0xd8,
                 ] {
-                    discretionary.extend(tlv(tag, &self.get(tag)?));
+                    discretionary.extend(tlv(tag, &self.object_value(tag)?));
                 }
                 body.extend(tlv(0x73, &discretionary));
                 Ok(tlv(0x6e, &body))
@@ -503,15 +510,14 @@ impl OpenPgp {
                 }
                 Ok(data)
             }
-            0xc7..=0xcc => Ok(self.objects.get(&tag).cloned().unwrap_or(vec![0; 20])),
-            0xce..=0xd0 => Ok(self.objects.get(&tag).cloned().unwrap_or(vec![0; 4])),
             0xd6..=0xd8 => Ok(vec![self.slots[usize::from(tag - 0xd6)].uif as u8, 0x20]),
             0xde => Ok((0..3)
                 .flat_map(|i| [i as u8 + 1, self.slots[i].status])
                 .collect()),
             0x93 => Ok(self.counter.to_be_bytes()[1..].to_vec()),
-            0x7a => Ok(tlv(0x7a, &tlv(0x93, &self.get(0x93)?))),
+            0x7a => Ok(tlv(0x7a, &tlv(0x93, &self.object_value(0x93)?))),
             0x7f21 => Ok(self.slots[2 - self.occurrence].certificate.clone()),
+            0xf9 => Ok(tlv(0x81, &[0])), // No PIN KDF.
             0xfa => {
                 let mut data = vec![];
                 for i in 0..3 {
@@ -529,11 +535,11 @@ impl OpenPgp {
                 self.required(2)?;
                 Ok(self.objects.get(&tag).cloned().unwrap_or_default())
             }
-            0x5f35 => Ok(self.objects.get(&tag).cloned().unwrap_or(vec![b'0'])),
+            0x5f35 => Ok(self.objects.get(&tag).cloned().unwrap_or(vec![b'9'])),
             0x5b | 0x5e | 0x5f2d | 0x5f50 | 0x0101 | 0x0102 => {
                 Ok(self.objects.get(&tag).cloned().unwrap_or_default())
             }
-            _ => Err(0x6a88),
+            _ => Err(0x6b00),
         }
     }
     fn put(&mut self, tag: u16, data: &[u8]) -> Result<Vec<u8>> {
@@ -574,10 +580,10 @@ impl OpenPgp {
                     return Err(0x6a80);
                 };
                 let uif = Uif::decode(value, self.firmware).ok_or(0x6a80u16)?;
+                if matches!(slot.uif, Uif::Fixed | Uif::CachedFixed) {
+                    return Err(0x6600);
+                }
                 if slot.uif != uif {
-                    if matches!(slot.uif, Uif::Fixed | Uif::CachedFixed) {
-                        return Err(0x6985);
-                    }
                     slot.uif = uif;
                     slot.presence = PresenceClient::default();
                 }
@@ -598,7 +604,7 @@ impl OpenPgp {
             0x5b if data.len() <= 39 => {
                 self.objects.insert(tag, data.to_vec());
             }
-            0x5f2d if !data.is_empty() && data.len() <= 8 && data.len().is_multiple_of(2) => {
+            0x5f2d if data.len() <= 8 => {
                 self.objects.insert(tag, data.to_vec());
             }
             0x5f35 if data.len() == 1 && matches!(data[0], b'0' | b'1' | b'2' | b'9') => {
@@ -607,7 +613,8 @@ impl OpenPgp {
             0x5e | 0x5f50 | 0x0101..=0x0104 => {
                 self.objects.insert(tag, data.to_vec());
             }
-            _ => return Err(0x6a80),
+            0x5b | 0x5f2d | 0x5f35 => return Err(0x6a80),
+            _ => return Err(0x6b00),
         }
         self.persistent_change = true;
         Ok(vec![])
@@ -786,13 +793,6 @@ impl OpenPgp {
             CHANGE_REFERENCE => self.change(c),
             RESET_RETRY => self.unblock(c),
             GET_DATA if c.data.is_empty() => self.get(u16::from_be_bytes([c.p1, c.p2])),
-            GET_DATA_ODD => {
-                let fields = parse_tlvs(c.data)?;
-                if fields.len() != 1 || fields[0].0 != 0x5c || fields[0].1.len() != 2 {
-                    return Err(0x6a80);
-                }
-                self.get(u16::from_be_bytes(fields[0].1.try_into().unwrap()))
-            }
             GET_NEXT_DATA if [c.p1, c.p2] == [0x7f, 0x21] && c.data.is_empty() => {
                 if self.occurrence >= 2 {
                     return Err(0x6a88);
@@ -1208,24 +1208,100 @@ mod tests {
     fn admin(state: &mut OpenPgp) {
         assert_eq!(send(state, 0x20, 0, 0x83, b"12345678").status, 0x9000);
     }
+    fn template_field(mut data: &[u8], path: &[u16]) -> Vec<u8> {
+        for tag in path {
+            data = parse_tlvs(data)
+                .unwrap()
+                .into_iter()
+                .find(|(t, _)| t == tag)
+                .unwrap()
+                .1;
+        }
+        data.to_vec()
+    }
+
     #[test]
-    fn language_uses_standard_tag_directly_and_inside_cardholder_data() {
+    fn language_is_written_directly_and_read_in_cardholder_data() {
         let mut state = OpenPgp::new(42, [5, 8, 0]);
+        assert_eq!(
+            send(&mut state, GET_DATA, 0, 0x65, &[]).data,
+            [0x65, 9, 0x5b, 0, 0x5f, 0x2d, 0, 0x5f, 0x35, 1, b'9']
+        );
+        assert_eq!(send(&mut state, GET_DATA, 0, 0xf9, &[]).data, [0x81, 1, 0]);
         assert_eq!(send(&mut state, PUT_DATA, 0x5f, 0x2d, b"de").status, 0x6982);
         admin(&mut state);
-        assert_eq!(send(&mut state, PUT_DATA, 0x5f, 0x2d, b"de").status, 0x9000);
-        assert_eq!(send(&mut state, PUT_DATA, 0xef, 0x2d, b"en").status, 0x6a80);
+        state.put(0x5b, b"Doe<<Jane").unwrap();
+        state.put(0x5f35, b"2").unwrap();
+        for language in [b"d".as_slice(), b"def", b"defrensv", b"de"] {
+            assert_eq!(
+                send(&mut state, PUT_DATA, 0x5f, 0x2d, language).status,
+                0x9000
+            );
+            assert_eq!(
+                template_field(&state.get(0x65).unwrap(), &[0x65, 0x5f2d]),
+                language
+            );
+        }
+        assert_eq!(send(&mut state, PUT_DATA, 0xef, 0x2d, b"en").status, 0x6b00);
+        assert_eq!(
+            send(&mut state, PUT_DATA, 0x5f, 0x2d, b"defrensvit").status,
+            0x6a80
+        );
         let mut restored =
             OpenPgp::from_persistent_state(42, [5, 8, 0], &state.persistent_state().unwrap())
                 .unwrap();
-        assert_eq!(send(&mut restored, GET_DATA, 0x5f, 0x2d, &[]).data, b"de");
-        let cardholder = send(&mut restored, GET_DATA, 0, 0x65, &[]).data;
-        let fields = parse_tlvs(&cardholder).unwrap();
-        assert_eq!(fields[0].0, 0x65);
-        assert!(
-            parse_tlvs(fields[0].1)
-                .unwrap()
-                .contains(&(0x5f2d, b"de".as_slice()))
+        for tag in [0x5bu16, 0x5f2d, 0x5f35, 0xef2d] {
+            let [p1, p2] = tag.to_be_bytes();
+            assert_eq!(send(&mut restored, GET_DATA, p1, p2, &[]).status, 0x6b00);
+        }
+        assert_eq!(
+            send(&mut restored, 0xcb, 0x3f, 0xff, &[0x5c, 2, 0x5f, 0x2d]).status,
+            0x6d00
+        );
+        assert_eq!(
+            send(&mut restored, GET_DATA, 0, 0x65, &[]).data,
+            b"\x65\x14\x5b\x09Doe<<Jane\x5f\x2d\x02de\x5f\x35\x012"
+        );
+        assert_eq!(
+            send(&mut restored, PUT_DATA, 0x5f, 0x2d, &[]).status,
+            0x6982
+        );
+        admin(&mut restored);
+        assert_eq!(
+            send(&mut restored, PUT_DATA, 0x5f, 0x2d, &[]).status,
+            0x9000
+        );
+        let restored =
+            OpenPgp::from_persistent_state(42, [5, 8, 0], &restored.persistent_state().unwrap())
+                .unwrap();
+        assert_eq!(
+            restored.get(0x65).unwrap(),
+            b"\x65\x12\x5b\x09Doe<<Jane\x5f\x2d\x00\x5f\x35\x012"
+        );
+    }
+
+    #[test]
+    fn read_key_metadata_through_templates() {
+        let mut state = OpenPgp::new(42, [5, 8, 0]);
+        admin(&mut state);
+        state.put(0xc7, &[42; 20]).unwrap();
+        state.put(0xce, &[1, 2, 3, 4]).unwrap();
+        for tag in [0x93, 0xc0].into_iter().chain(0xc5..=0xd0) {
+            assert_eq!(send(&mut state, GET_DATA, 0, tag, &[]).status, 0x6b00);
+        }
+        let app = send(&mut state, GET_DATA, 0, 0x6e, &[]).data;
+        assert_eq!(&template_field(&app, &[0x6e, 0x73, 0xc5])[..20], &[42; 20]);
+        assert_eq!(
+            &template_field(&app, &[0x6e, 0x73, 0xcd])[..4],
+            &[1, 2, 3, 4]
+        );
+        assert_eq!(
+            template_field(&state.get(0x7a).unwrap(), &[0x7a, 0x93]),
+            [0; 3]
+        );
+        assert_eq!(
+            template_field(&app, &[0x6e, 0x73, 0xc4]),
+            state.get(0xc4).unwrap()
         );
     }
 
@@ -1334,7 +1410,9 @@ mod tests {
             for (tag, attributes) in (0xd6..=0xd8).zip(0xc1..=0xc3) {
                 state.put(attributes, &rsa_attributes(2048)).unwrap();
                 assert_eq!(state.get(tag).unwrap(), [fixed, 0x20]);
-                assert_eq!(state.put(tag, &[3, 0x20]), Err(0x6985));
+                assert_eq!(state.put(tag, &[fixed, 0x20]), Err(0x6600));
+                assert_eq!(state.put(tag, &[3, 0x20]), Err(0x6600));
+                assert_eq!(state.get(tag).unwrap(), [fixed, 0x20]);
                 state.put(attributes, &rsa_attributes(4096)).unwrap();
                 assert_eq!(state.get(tag).unwrap(), [0, 0x20]);
                 state.put(tag, &[1, 0x20]).unwrap();
@@ -1480,6 +1558,7 @@ mod tests {
         let attributes = parse_tlvs(outer[0].1).unwrap();
         admin(&mut state);
         for tag in [0xc1, 0xc2, 0xc3] {
+            assert_eq!(send(&mut state, GET_DATA, 0, tag as u8, &[]).status, 0x6b00);
             let rsa: Vec<_> = attributes
                 .iter()
                 .filter(|(t, a)| *t == tag && a[0] == 1)
@@ -1494,7 +1573,10 @@ mod tests {
                 ]
             );
             assert_eq!(
-                send(&mut state, 0xca, 0, tag as u8, &[]).data,
+                template_field(
+                    &send(&mut state, GET_DATA, 0, 0x6e, &[]).data,
+                    &[0x6e, 0x73, tag]
+                ),
                 [1, 8, 0, 0, 17, 0]
             );
             for width in [17, 32] {
@@ -1503,7 +1585,10 @@ mod tests {
                     let value = [1, a, b, 0, width, 0];
                     assert_eq!(send(&mut state, 0xda, 0, tag as u8, &value).status, 0x9000);
                     assert_eq!(
-                        send(&mut state, 0xca, 0, tag as u8, &[]).data,
+                        template_field(
+                            &send(&mut state, GET_DATA, 0, 0x6e, &[]).data,
+                            &[0x6e, 0x73, tag]
+                        ),
                         [1, a, b, 0, 17, 0]
                     );
                 }
@@ -1774,7 +1859,7 @@ mod tests {
         );
         assert_eq!(state.slots[0].key.as_ref().unwrap().public(), previous);
         assert_eq!(send(&mut state, 0xda, 0, 0xd6, &[2, 0x20]).status, 0x9000);
-        assert_eq!(send(&mut state, 0xda, 0, 0xd6, &[0, 0x20]).status, 0x6985);
+        assert_eq!(send(&mut state, 0xda, 0, 0xd6, &[0, 0x20]).status, 0x6600);
         assert_eq!(send(&mut state, 0x20, 0, 0x81, b"123456").status, 0x9000);
         let digest = HashAlgorithm::Sha256.digest(b"touch");
         assert!(matches!(
