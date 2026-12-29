@@ -171,16 +171,20 @@ fn cred_protect_invalid_levels_do_not_create_credentials() {
 }
 
 fn option(state: &mut FidoState, name: &str) -> bool {
+    get_option(state, name).unwrap_or_else(|| panic!("missing option {name}"))
+}
+
+fn get_option(state: &mut FidoState, name: &str) -> Option<bool> {
     let info = exchange(state, &[4]);
     let mut options = field(&info, 4);
     for _ in 0..options.map().unwrap().unwrap() {
         let key = options.str().unwrap();
         let value = options.bool().unwrap();
         if key == name {
-            return value;
+            return Some(value);
         }
     }
-    panic!("missing option {name}");
+    None
 }
 
 fn config_request(sub: u8, params: &[u8], protocol: u8, token: &[u8]) -> Vec<u8> {
@@ -354,8 +358,25 @@ fn config_before_pin_only_allows_reversing_always_uv_once_enabled() {
 }
 
 #[test]
-fn config_enterprise_attestation_is_opt_in_and_separate() {
+fn config_default_profile_rejects_enterprise_enable() {
     let mut state = fresh();
+    assert_eq!(get_option(&mut state, "ep"), None);
+    let token = issue_authorization(&mut state, 2, ACFG, None).unwrap();
+    state.take_persistent_change();
+    assert_eq!(
+        exchange(&mut state, &config_request(1, &[], 2, &token)),
+        [CTAP1_ERR_INVALID_PARAMETER]
+    );
+    assert!(!state.take_persistent_change());
+    assert_eq!(get_option(&mut state, "ep"), None);
+}
+
+#[test]
+fn config_enterprise_attestation_is_opt_in_and_separate() {
+    let mut state = FidoState::new(
+        [7; 16],
+        FidoConfiguration::default().with_enterprise_attestation(true),
+    );
     assert!(!option(&mut state, "ep"));
     let mut request = make_credential_request(RP, 5, &[-7]);
     request[1] += 1;
@@ -368,6 +389,7 @@ fn config_enterprise_attestation_is_opt_in_and_separate() {
     let enable = config_request(1, &[], 2, &token);
     assert_eq!(exchange(&mut state, &enable), [0]);
     assert_eq!(exchange(&mut state, &enable), [0]);
+    // A persisted enterprise identity remains usable under default settings.
     let mut state = restart(&state);
     assert!(option(&mut state, "ep"));
     let response = exchange_with_vector_authorization(&mut state, &request);
@@ -384,7 +406,33 @@ fn config_enterprise_attestation_is_opt_in_and_separate() {
         )
     );
     assert_eq!(exchange(&mut state, &[7]), [0]);
-    assert!(!option(&mut state, "ep"));
+    assert_eq!(get_option(&mut state, "ep"), None);
+}
+
+#[test]
+fn config_min_pin_limits_new_lists_and_restores_existing_ones() {
+    let mut state = fresh();
+    state.policy.min_pin_rps = (0..8).map(|i| format!("{i}.example")).collect();
+    let mut restored = restart(&state);
+    assert_eq!(restored.policy.min_pin_rps, state.policy.min_pin_rps);
+    let info = exchange(&mut restored, &[AUTHENTICATOR_GET_INFO]);
+    assert_eq!(field(&info, 16).u8().unwrap(), 1);
+    let token = issue_authorization(&mut restored, 2, ACFG, None).unwrap();
+    restored.take_persistent_change();
+    let params = b"\xa2\x01\x05\x02\x82\x6bone.example\x6btwo.example";
+    assert_eq!(
+        exchange(&mut restored, &config_request(3, params, 2, &token)),
+        [CTAP2_ERR_KEY_STORE_FULL]
+    );
+    assert!(!restored.take_persistent_change());
+    assert_eq!(restored.policy.min_pin, 4);
+    assert_eq!(restored.policy.min_pin_rps, state.policy.min_pin_rps);
+    let params = b"\xa1\x02\x81\x6bone.example";
+    assert_eq!(
+        exchange(&mut restored, &config_request(3, params, 2, &token)),
+        [0]
+    );
+    assert_eq!(restart(&restored).policy.min_pin_rps, ["one.example"]);
 }
 
 #[test]
@@ -556,6 +604,6 @@ fn version_seven_preserves_cred_protect_without_authenticator_config() {
         [CTAP2_ERR_NO_CREDENTIALS]
     );
     assert!(!option(&mut upgraded, "alwaysUv"));
-    assert!(!option(&mut upgraded, "ep"));
+    assert_eq!(get_option(&mut upgraded, "ep"), None);
     assert_eq!(field(&exchange(&mut upgraded, &[4]), 13).u8().unwrap(), 4);
 }

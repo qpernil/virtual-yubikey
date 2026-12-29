@@ -91,6 +91,7 @@ pub(crate) struct FidoState {
     persistent_token_granted: bool,
     pin_uv_auth_protocols: Vec<u8>,
     permissioned_pin_uv_auth_tokens: bool,
+    enterprise_attestation: bool,
     credential_algorithms: Vec<FidoCredentialAlgorithm>,
     credentials: Vec<ResidentCredential>,
     rp_enumeration: VecDeque<usize>,
@@ -272,6 +273,7 @@ impl FidoState {
             persistent_token_granted: false,
             pin_uv_auth_protocols: configuration.pin_uv_auth_protocols,
             permissioned_pin_uv_auth_tokens: configuration.permissioned_pin_uv_auth_tokens,
+            enterprise_attestation: configuration.enterprise_attestation,
             credential_algorithms: configuration.credential_algorithms,
             credentials: Vec::new(),
             rp_enumeration: VecDeque::new(),
@@ -2109,7 +2111,8 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
     let options = [
         (
             "ep",
-            configurable.then_some(state.policy.enterprise.is_some()),
+            (configurable && (state.enterprise_attestation || state.policy.enterprise.is_some()))
+                .then_some(state.policy.enterprise.is_some()),
         ),
         ("rk", Some(true)),
         ("plat", Some(false)),
@@ -3321,7 +3324,6 @@ mod tests {
         assert_eq!(
             options,
             [
-                ("ep".to_owned(), false),
                 ("rk".to_owned(), true),
                 ("plat".to_owned(), false),
                 ("alwaysUv".to_owned(), false),

@@ -347,6 +347,7 @@ pub struct FidoConfiguration {
     pub(crate) initial_pin: Option<Vec<u8>>,
     pub(crate) pin_uv_auth_protocols: Vec<u8>,
     pub(crate) permissioned_pin_uv_auth_tokens: bool,
+    pub(crate) enterprise_attestation: bool,
     pub(crate) credential_algorithms: Vec<FidoCredentialAlgorithm>,
 }
 
@@ -356,6 +357,7 @@ impl FidoConfiguration {
             initial_pin: Some(b"123456".to_vec()),
             pin_uv_auth_protocols: vec![2, 1],
             permissioned_pin_uv_auth_tokens: true,
+            enterprise_attestation: false,
             credential_algorithms: FidoCredentialAlgorithm::ALL.to_vec(),
         }
     }
@@ -377,6 +379,13 @@ impl FidoConfiguration {
 
     pub fn with_permissioned_pin_uv_auth_tokens(mut self, supported: bool) -> Self {
         self.permissioned_pin_uv_auth_tokens = supported;
+        self
+    }
+
+    /// Allow authenticatorConfig to provision a virtual enterprise identity.
+    /// Previously provisioned identities remain enabled until FIDO reset.
+    pub fn with_enterprise_attestation(mut self, supported: bool) -> Self {
+        self.enterprise_attestation = supported;
         self
     }
 

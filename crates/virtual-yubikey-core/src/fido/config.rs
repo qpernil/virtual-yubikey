@@ -6,7 +6,9 @@ use crate::fido_attestation::Identity;
 const ENABLE_ENTERPRISE: u8 = 1;
 const TOGGLE_ALWAYS_UV: u8 = 2;
 const SET_MIN_PIN: u8 = 3;
-pub(super) const MAX_RP_IDS: u8 = 8;
+pub(super) const MAX_RP_IDS: u8 = 1;
+// Version 8 records can contain lists written with the original eight-RP limit.
+const MAX_STORED_RP_IDS: u8 = 8;
 const DEFAULT_MIN_PIN: u8 = 4;
 
 #[derive(Clone)]
@@ -55,7 +57,7 @@ impl Policy {
             return Err(error);
         }
         let force_change = decoder.bool().map_err(|_| error)?;
-        let min_pin_rps = read_rps(decoder).map_err(|_| error)?;
+        let min_pin_rps = read_rps(decoder, MAX_STORED_RP_IDS).map_err(|_| error)?;
         let enterprise = decode_identity(decoder)?;
         Ok(Self {
             always_uv,
@@ -67,13 +69,13 @@ impl Policy {
     }
 }
 
-fn read_rps(decoder: &mut minicbor::Decoder<'_>) -> Result<Vec<String>, u8> {
+fn read_rps(decoder: &mut minicbor::Decoder<'_>, limit: u8) -> Result<Vec<String>, u8> {
     let count = decoder
         .array()
         .ok()
         .flatten()
         .ok_or(CTAP2_ERR_INVALID_CBOR)?;
-    if count > u64::from(MAX_RP_IDS) {
+    if count > u64::from(limit) {
         return Err(CTAP2_ERR_KEY_STORE_FULL);
     }
     (0..count)
@@ -97,7 +99,7 @@ fn set_min_pin(state: &mut FidoState, params: &[u8]) -> Result<(), u8> {
             1 if length.is_none() => {
                 length = Some(decoder.u8().map_err(|_| CTAP2_ERR_INVALID_CBOR)?)
             }
-            2 if rps.is_none() => rps = Some(read_rps(&mut decoder)?),
+            2 if rps.is_none() => rps = Some(read_rps(&mut decoder, MAX_RP_IDS)?),
             3 if force.is_none() => {
                 force = Some(decoder.bool().map_err(|_| CTAP2_ERR_INVALID_CBOR)?)
             }
@@ -159,6 +161,9 @@ pub(super) fn configure(state: &mut FidoState, payload: &[u8]) -> Result<(), u8>
     match request.subcommand {
         ENABLE_ENTERPRISE => {
             if state.policy.enterprise.is_none() {
+                if !state.enterprise_attestation {
+                    return Err(CTAP1_ERR_INVALID_PARAMETER);
+                }
                 state.policy.enterprise = Some(Identity::generate().map_err(|_| CTAP2_ERR_OTHER)?);
             }
         }

@@ -378,10 +378,16 @@ available unless Always UV is on, in which case only disabling it is allowed.
   increase until reset. A PIN shorter than the new minimum or an explicit
   force-change request blocks token issuance until the PIN changes. The
   `minPinLength` registration extension discloses the value only to configured
-  relying parties. The emulator accepts up to eight RP IDs.
-- **Enterprise attestation** is opt-in. Platform-managed requests (mode 2)
-  use a separate virtual, self-signed identity and return `epAtt=true`. There
-  is no vendor RP list, so mode 1 uses ordinary packed attestation.
+  relying parties. As on a YubiKey 5C Nano (5.7.4), GetInfo reports a limit
+  of one RP ID. A longer list returns `KEY_STORE_FULL` (`28`) without changing
+  policy. Saved lists of up to eight entries survive until replaced or reset.
+- **Enterprise attestation** is unavailable on the default profile, as on the
+  tested Nano. GetInfo omits `ep` and an authenticated enable request returns
+  `INVALID_PARAMETER` (`02`). Fixtures can opt in with
+  `FidoConfiguration::with_enterprise_attestation(true)`. Once enabled, mode 2
+  uses a separate virtual, self-signed identity and returns `epAtt=true`.
+  Mode 1 uses ordinary packed attestation. A saved enterprise identity remains
+  active until reset.
 
 FIDO reset restores these defaults, clears the RP list and discards the
 enterprise identity. The ordinary attestation identity survives reset.
