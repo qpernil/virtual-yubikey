@@ -46,7 +46,6 @@ impl Card {
         self.device.persistent_applet(applet)
     }
 
-    #[cfg(unix)]
     pub(crate) fn take_management_reboot(&mut self) -> bool {
         self.device.take_management_reboot()
     }
@@ -60,6 +59,10 @@ impl Card {
 
     pub(crate) fn management(&self) -> virtual_yubikey_core::Management {
         self.device.management()
+    }
+
+    pub(crate) fn abort_exchange(&mut self) {
+        self.device.abort_exchange();
     }
 
     pub(crate) fn reset(&mut self) {

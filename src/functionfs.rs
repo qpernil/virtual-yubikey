@@ -60,7 +60,9 @@ pub(crate) fn run_worker(
     let usb_management = management.clone();
     let (card, authenticator) = device.separate_fido();
     let fido_state = Arc::new(Mutex::new(authenticator));
-    let ccid_state = Arc::new(Mutex::new(crate::ccid::Device::from_device(card)));
+    let ccid = crate::ccid::Device::from_device(card);
+    let abort = ccid.abort_handle();
+    let ccid_state = Arc::new(Mutex::new(ccid));
     let snapshot_fido = fido_state.clone();
     let snapshot_ccid = ccid_state.clone();
     let persistence = device_storage.start(
@@ -86,6 +88,7 @@ pub(crate) fn run_worker(
     let device_handle = persistence.handle();
     let fido = device_handle.applet(PersistentApplet::Fido, fido_state);
     let smartcard = CcidPersistenceHandle {
+        abort,
         state: ccid_state,
         persistence: device_handle,
     };
@@ -284,7 +287,7 @@ impl Worker for YubiKeyWorker<'_> {
     }
 
     fn control_request(&self, request: &[u8]) -> io::Result<Vec<u8>> {
-        respond_to_control_request(self.active.get(), request)
+        respond_to_control_request(self.active.get(), &self.smartcard.abort, request)
     }
 }
 
@@ -299,6 +302,7 @@ struct WorkerStorage {
 
 #[derive(Clone)]
 struct CcidPersistenceHandle {
+    abort: Arc<crate::ccid::Abort>,
     state: Arc<Mutex<crate::ccid::Device>>,
     persistence: DevicePersistenceHandle,
 }
@@ -481,7 +485,11 @@ impl Endpoints {
     }
 }
 
-fn respond_to_control_request(interfaces: UsbInterfaces, request: &[u8]) -> io::Result<Vec<u8>> {
+fn respond_to_control_request(
+    interfaces: UsbInterfaces,
+    abort: &crate::ccid::Abort,
+    request: &[u8],
+) -> io::Result<Vec<u8>> {
     let setup: &[u8; 8] = request
         .get(..8)
         .ok_or_else(|| data_error("truncated USB control request"))?
@@ -529,11 +537,13 @@ fn respond_to_control_request(interfaces: UsbInterfaces, request: &[u8]) -> io::
         {
             return Ok(vec![1]);
         }
-        (0x21, 0x01, _, interface)
+        (0x21, 0x01, value, interface)
             if interfaces.ccid
+                && value & 0xff == 0
                 && interface == interfaces.ccid_interface() as u16
                 && output.is_empty() =>
         {
+            abort.request((value >> 8) as u8);
             return Ok(vec![1]);
         }
         (0xa1, 0x02, _, interface)
@@ -665,13 +675,14 @@ fn serve_ccid(
                             &request[..length],
                             &clock,
                             || {
-                                presence.wait_for(CCID_TOUCH_TIMEOUT, || {
-                                    Ok(if stopping() {
+                                let granted = presence.wait_for(CCID_TOUCH_TIMEOUT, || {
+                                    Ok(if stopping() || ccid.abort.pending() {
                                         crate::presence::WaitControl::Cancel
                                     } else {
                                         crate::presence::WaitControl::Continue
                                     })
-                                })
+                                })?;
+                                Ok(granted && !ccid.abort.pending())
                             },
                             &mut |protocol, request| {
                                 force_fido |= matches!(protocol, FidoProtocol::U2f)
@@ -680,6 +691,7 @@ fn serve_ccid(
                                     &fido,
                                     &fido_operations,
                                     &presence,
+                                    Some(&ccid.abort),
                                     protocol,
                                     request,
                                 ) {
@@ -693,7 +705,12 @@ fn serve_ccid(
                                     }
                                 }
                             },
-                            |keepalive| queue_ccid_reply(&replies_out, keepalive.to_vec(), None),
+                            |keepalive| {
+                                if ccid.abort.pending() {
+                                    return Ok(());
+                                }
+                                queue_ccid_reply(&replies_out, keepalive.to_vec(), None)
+                            },
                         )?;
                         if let Some(error) = fido_error {
                             return Err(error);
@@ -725,8 +742,10 @@ fn serve_ccid(
                     ccid.persistence.check_health()?;
                     // Let the writer signal only after the final bulk-IN transfer.
                     let mut replies = replies.into_iter().peekable();
-                    while let Some(reply) = replies.next() {
-                        let signal = (restart && replies.peek().is_none()).then(|| reboot.clone());
+                    while let Some(mut reply) = replies.next() {
+                        let aborted = ccid.abort.intercept(&mut reply);
+                        let signal = (restart && !aborted && replies.peek().is_none())
+                            .then(|| reboot.clone());
                         queue_ccid_reply(&replies_out, reply, signal)?;
                     }
                     if config_changed {
@@ -772,7 +791,16 @@ fn serve_hid(
             management,
         );
         while !stopping() {
-            let report = match receiver.recv_timeout(Duration::from_millis(250)) {
+            let timeout = ctaphid
+                .deadline()
+                .map_or(Duration::from_millis(250), |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+            let received = receiver.recv_timeout(timeout);
+            if let Some(error) = ctaphid.expire(Instant::now()) {
+                write_transfer(&mut input, &error)?;
+            }
+            let report = match received {
                 Ok(Ok(report)) => report,
                 Ok(Err(error)) => return Err(error),
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -809,10 +837,17 @@ fn serve_hid(
                     let mut mutation = None;
                     let mut command_error = None;
                     let channel = u32::from_be_bytes(report[0..4].try_into().unwrap());
-                    let replies = ctaphid.receive(&report, |protocol, request| {
+                    let mut command_io = HidCommand {
+                        input: &mut input,
+                        reports: receiver,
+                        channel,
+                        clock: &clock,
+                        resync: None,
+                    };
+                    let mut replies = ctaphid.receive(&report, |protocol, request| {
                         if matches!(protocol, FidoProtocol::U2f) {
                             return match exchange_shared_fido(
-                                &fido, &operations, &presence, protocol, request,
+                                &fido, &operations, &presence, None, protocol, request,
                             ) {
                                 Ok((response, receipt)) => {
                                     mutation = receipt;
@@ -893,58 +928,42 @@ fn serve_hid(
                                 ),
                             );
                         }
-                        let response = if FidoAuthenticator::requires_user_presence(request) {
-                            match wait_for_touch(&mut input, receiver, channel, &presence, &clock) {
-                                Ok(crate::presence::WaitOutcome::Granted) => match exchange_persistent_fido_with_keepalives(
-                                    &fido, &mut input, receiver, request, channel, true, &clock,
-                                ) {
-                                    Ok((response, receipt)) => {
-                                        mutation = receipt;
-                                        response
-                                    }
-                                    Err(error) => {
-                                        command_error = Some(error);
-                                        vec![0x7f]
-                                    }
-                                },
-                                Ok(crate::presence::WaitOutcome::Cancelled) => vec![0x2d],
-                                Ok(crate::presence::WaitOutcome::TimedOut) => vec![0x2f],
-                                Err(error) => {
-                                    command_error = Some(error);
-                                    vec![0x7f]
-                                }
+                        let response = match exchange_persistent_fido_with_keepalives(
+                            &fido, &mut command_io, request, &presence,
+                        ) {
+                            Ok((response, receipt)) => {
+                                mutation = receipt;
+                                response
                             }
-                        } else {
-                            match exchange_persistent_fido_with_keepalives(
-                                &fido, &mut input, receiver, request, channel, false, &clock,
-                            ) {
-                                Ok((response, receipt)) => {
-                                    mutation = receipt;
-                                    response
-                                }
-                                Err(error) => {
-                                    command_error = Some(error);
-                                    vec![0x7f]
-                                }
+                            Err(error) => {
+                                command_error = Some(error);
+                                vec![0x7f]
                             }
                         };
+                        if command_io.resync.is_some() {
+                            return response;
+                        }
                         let status = response.first().copied().unwrap_or_default();
                         diagnostics::log(
                             Level::Info,
                             "ctap2",
                             "response",
                             format_args!(
-                            "command=0x{command:02x} status=0x{status:02x} name={} cbor_length={}",
-                            if response.is_empty() {
-                                "missing"
-                            } else {
-                                ctap_status_name(status)
-                            },
-                            response.len().saturating_sub(1)
-                        ),
+                                "command=0x{command:02x} status=0x{status:02x} name={} cbor_length={}",
+                                if response.is_empty() {
+                                    "missing"
+                                } else {
+                                    ctap_status_name(status)
+                                },
+                                response.len().saturating_sub(1)
+                            ),
                         );
                         response
                     });
+                    // INIT replaces the interrupted CBOR reply, unlike CANCEL.
+                    if let Some(init) = command_io.resync {
+                        replies = ctaphid.receive(&init, |_, _| unreachable!());
+                    }
                     if ctaphid.take_management_change() {
                         persistence.record_mutations([PersistentApplet::Management])?;
                         persistence.flush()?;
@@ -1035,26 +1054,24 @@ fn requires_ctap_flush(request: &[u8]) -> bool {
 
 fn exchange_persistent_fido_with_keepalives(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
-    input: &mut File,
-    reports: &Receiver<io::Result<Vec<u8>>>,
+    command: &mut HidCommand<'_>,
     request: &[u8],
-    channel: u32,
-    follows_user_presence: bool,
-    clock: &crate::keepalive::Handle,
+    presence: &crate::presence::Service,
 ) -> io::Result<(Vec<u8>, Option<MutationReceipt>)> {
+    let follows_user_presence = FidoAuthenticator::requires_user_presence(request);
+    if follows_user_presence {
+        match wait_for_touch(command, presence)? {
+            crate::presence::WaitOutcome::Granted => {}
+            crate::presence::WaitOutcome::Cancelled => return Ok((vec![0x2d], None)),
+            crate::presence::WaitOutcome::TimedOut => return Ok((vec![0x2f], None)),
+        }
+    }
     let mut state = fido
         .state()
         .lock()
         .map_err(|_| io::Error::other("FIDO state lock poisoned"))?;
-    let response = exchange_fido_with_keepalives(
-        input,
-        reports,
-        &mut state,
-        request,
-        channel,
-        follows_user_presence,
-        clock,
-    )?;
+    let response =
+        exchange_fido_with_keepalives(command, &mut state, request, follows_user_presence)?;
     let mutation = state
         .take_persistent_change()
         .then(|| fido.record_mutation())
@@ -1070,6 +1087,7 @@ fn exchange_shared_fido(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
     operations: &FidoOperationCoordinator,
     presence: &crate::presence::Service,
+    abort: Option<&crate::ccid::Abort>,
     protocol: FidoProtocol,
     request: &[u8],
 ) -> io::Result<(Vec<u8>, Option<MutationReceipt>)> {
@@ -1084,7 +1102,7 @@ fn exchange_shared_fido(
                 started.saturating_duration_since(epoch).as_micros(),
             )
         });
-    let result = exchange_shared_fido_inner(fido, operations, presence, protocol, request);
+    let result = exchange_shared_fido_inner(fido, operations, presence, abort, protocol, request);
     if let Some((started, start_us)) = trace {
         let duration_us = started.elapsed().as_micros();
         let instruction = request.get(1).copied().unwrap_or_default();
@@ -1123,6 +1141,7 @@ fn exchange_shared_fido_inner(
     fido: &AppletPersistenceHandle<FidoAuthenticator>,
     operations: &FidoOperationCoordinator,
     presence: &crate::presence::Service,
+    abort: Option<&crate::ccid::Abort>,
     protocol: FidoProtocol,
     request: &[u8],
 ) -> io::Result<(Vec<u8>, Option<MutationReceipt>)> {
@@ -1193,11 +1212,13 @@ fn exchange_shared_fido_inner(
     let requires_presence = FidoAuthenticator::requires_user_presence(request);
     if requires_presence {
         match presence.wait_for_outcome(FIDO_TOUCH_TIMEOUT, || {
-            Ok(if stopping() {
-                crate::presence::WaitControl::Cancel
-            } else {
-                crate::presence::WaitControl::Continue
-            })
+            Ok(
+                if stopping() || abort.is_some_and(crate::ccid::Abort::pending) {
+                    crate::presence::WaitControl::Cancel
+                } else {
+                    crate::presence::WaitControl::Continue
+                },
+            )
         })? {
             crate::presence::WaitOutcome::Granted => {}
             crate::presence::WaitOutcome::Cancelled => return Ok((vec![0x2d], None)),
@@ -1209,6 +1230,9 @@ fn exchange_shared_fido_inner(
         .state()
         .lock()
         .map_err(|_| io::Error::other("FIDO state lock poisoned"))?;
+    if abort.is_some_and(crate::ccid::Abort::pending) {
+        return Ok((vec![0x2d], None));
+    }
     let response = state.exchange_with_presence(
         request,
         if requires_presence {
@@ -1226,14 +1250,12 @@ fn exchange_shared_fido_inner(
 }
 
 fn exchange_fido_with_keepalives(
-    input: &mut File,
-    reports: &Receiver<io::Result<Vec<u8>>>,
+    command: &mut HidCommand<'_>,
     fido: &mut FidoAuthenticator,
     request: &[u8],
-    channel: u32,
     follows_user_presence: bool,
-    clock: &crate::keepalive::Handle,
 ) -> io::Result<Vec<u8>> {
+    let channel = command.channel;
     // ClientPIN has no user-presence wait. Execute it on the authoritative
     // state: cancelling a speculative clone must not roll back a wrong PIN
     // attempt or a PIN change. The caller persists mutations before replying.
@@ -1245,7 +1267,9 @@ fn exchange_fido_with_keepalives(
     } else {
         HID_PROCESSING_KEEPALIVE_DELAY
     };
-    let keepalives = clock.subscribe(initial_delay, HID_KEEPALIVE_INTERVAL)?;
+    let keepalives = command
+        .clock
+        .subscribe(initial_delay, HID_KEEPALIVE_INTERVAL)?;
     let started = Instant::now();
     let mut staged = fido.clone();
     let request = request.to_vec();
@@ -1266,6 +1290,19 @@ fn exchange_fido_with_keepalives(
 
     let mut processing_keepalives = 0_u64;
     loop {
+        if command.interrupted()? {
+            diagnostics::log(
+                Level::Info,
+                "ctaphid",
+                "processing_cancelled",
+                format_args!(
+                    "channel={channel:08x} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ),
+            );
+            return Ok(vec![0x2d]);
+        }
+
         match result_rx.try_recv() {
             Ok((completed, response)) => {
                 *fido = completed;
@@ -1288,19 +1325,6 @@ fn exchange_fido_with_keepalives(
             }
         }
 
-        if poll_hid_cancel(reports, channel, "report_ignored_while_processing")? {
-            diagnostics::log(
-                Level::Info,
-                "ctaphid",
-                "processing_cancelled",
-                format_args!(
-                    "channel={channel:08x} elapsed_ms={}",
-                    started.elapsed().as_millis()
-                ),
-            );
-            return Ok(vec![0x2d]);
-        }
-
         if keepalives.tick_due() {
             if processing_keepalives == 0 {
                 diagnostics::log(
@@ -1311,7 +1335,7 @@ fn exchange_fido_with_keepalives(
                 );
             }
             write_transfer(
-                &mut *input,
+                command.input,
                 &crate::ctaphid::keepalive(channel, crate::ctaphid::KeepaliveStatus::Processing),
             )?;
             processing_keepalives += 1;
@@ -1321,18 +1345,18 @@ fn exchange_fido_with_keepalives(
 }
 
 fn wait_for_touch(
-    input: &mut File,
-    reports: &Receiver<io::Result<Vec<u8>>>,
-    channel: u32,
+    command: &mut HidCommand<'_>,
     presence: &crate::presence::Service,
-    clock: &crate::keepalive::Handle,
 ) -> io::Result<crate::presence::WaitOutcome> {
-    let keepalives = clock.subscribe(Duration::ZERO, HID_KEEPALIVE_INTERVAL)?;
+    let channel = command.channel;
+    let keepalives = command
+        .clock
+        .subscribe(Duration::ZERO, HID_KEEPALIVE_INTERVAL)?;
     presence.wait_for_outcome(FIDO_TOUCH_TIMEOUT, || {
         if stopping() {
             return Ok(crate::presence::WaitControl::Cancel);
         }
-        if poll_hid_cancel(reports, channel, "report_ignored_while_waiting")? {
+        if command.interrupted()? {
             diagnostics::log(
                 Level::Info,
                 "fido",
@@ -1344,7 +1368,7 @@ fn wait_for_touch(
 
         if keepalives.tick_due() {
             write_transfer(
-                &mut *input,
+                command.input,
                 &crate::ctaphid::keepalive(
                     channel,
                     crate::ctaphid::KeepaliveStatus::UserPresenceNeeded,
@@ -1355,42 +1379,41 @@ fn wait_for_touch(
     })
 }
 
-fn poll_hid_cancel(
-    reports: &Receiver<io::Result<Vec<u8>>>,
+struct HidCommand<'a> {
+    input: &'a mut File,
+    reports: &'a Receiver<io::Result<Vec<u8>>>,
     channel: u32,
-    ignored_event: &'static str,
-) -> io::Result<bool> {
-    let bytes = match reports.try_recv() {
-        Ok(result) => result?,
-        Err(TryRecvError::Empty) => return Ok(false),
-        Err(TryRecvError::Disconnected) if stopping() => {
+    clock: &'a crate::keepalive::Handle,
+    resync: Option<[u8; crate::ctaphid::REPORT_SIZE]>,
+}
+
+impl HidCommand<'_> {
+    fn interrupted(&mut self) -> io::Result<bool> {
+        use crate::ctaphid::{DuringCommand, during_command};
+        let bytes = match self.reports.try_recv() {
+            Ok(result) => result?,
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Disconnected) if stopping() => return Ok(true),
+            Err(TryRecvError::Disconnected) => {
+                return Err(io::Error::other("FIDO OUT reader stopped"));
+            }
+        };
+        let Ok(report) = bytes.as_slice().try_into() else {
             return Ok(false);
+        };
+        match during_command(report, self.channel) {
+            DuringCommand::Ignore => {}
+            DuringCommand::Respond(reply) => {
+                write_transfer(self.input, &reply)?;
+            }
+            DuringCommand::Cancel => return Ok(true),
+            DuringCommand::Resync => {
+                self.resync = Some(*report);
+                return Ok(true);
+            }
         }
-        Err(TryRecvError::Disconnected) => return Err(io::Error::other("FIDO OUT reader stopped")),
-    };
-    let Ok(report) = bytes.as_slice().try_into() else {
-        diagnostics::log(
-            Level::Info,
-            "ctaphid",
-            "report_rejected",
-            format_args!("reason=invalid_length length={}", bytes.len()),
-        );
-        return Ok(false);
-    };
-    if crate::ctaphid::is_cancel(report, channel) {
-        return Ok(true);
+        Ok(false)
     }
-    diagnostics::log(
-        Level::Debug,
-        "ctaphid",
-        ignored_event,
-        format_args!(
-            "channel={:08x} command={:02x}",
-            u32::from_be_bytes(report[0..4].try_into().unwrap()),
-            report[4]
-        ),
-    );
-    Ok(false)
 }
 
 fn ctap_command_name(command: u8) -> &'static str {
@@ -1513,22 +1536,6 @@ fn data_error(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_complete_cancel_for_the_active_hid_channel_interrupts_work() {
-        let (sender, reports) = mpsc::channel();
-        let mut cancel = vec![0; crate::ctaphid::REPORT_SIZE];
-        cancel[3] = 1;
-        cancel[4] = 0x91;
-        let poll = |channel| poll_hid_cancel(&reports, channel, "ignored").unwrap();
-        assert!(!poll(1));
-        sender.send(Ok(cancel[..7].to_vec())).unwrap();
-        assert!(!poll(1));
-        sender.send(Ok(cancel.clone())).unwrap();
-        assert!(!poll(2));
-        sender.send(Ok(cancel)).unwrap();
-        assert!(poll(1));
-    }
 
     #[test]
     fn a_pending_zlp_does_not_prevent_queuing_the_next_command_response() {

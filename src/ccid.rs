@@ -5,6 +5,7 @@ use crate::keepalive;
 use crate::smartcard::{ATR, Card};
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ const PC_TO_RDR_ESCAPE: u8 = 0x6b;
 const PC_TO_RDR_GET_PARAMETERS: u8 = 0x6c;
 const PC_TO_RDR_RESET_PARAMETERS: u8 = 0x6d;
 const PC_TO_RDR_XFR_BLOCK: u8 = 0x6f;
+const PC_TO_RDR_ABORT: u8 = 0x72;
 const PC_TO_RDR_SET_DATA_RATE_AND_CLOCK: u8 = 0x73;
 
 const RDR_TO_PC_DATA_BLOCK: u8 = 0x80;
@@ -32,6 +34,7 @@ const STATUS_ICC_ABSENT: u8 = 0x02;
 const ERROR_COMMAND_NOT_SUPPORTED: u8 = 0x00;
 const ERROR_BAD_LENGTH: u8 = 0x01;
 const ERROR_SLOT_NOT_EXIST: u8 = 0x05;
+const CMD_ABORTED: u8 = 0xff;
 const ERROR_BAD_LEVEL_PARAMETER: u8 = 0x08;
 
 const CCID_HEADER_LENGTH: usize = 10;
@@ -48,7 +51,67 @@ const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 type FidoHandler<'a> = dyn FnMut(virtual_yubikey_core::FidoProtocol, &[u8]) -> Vec<u8> + Send + 'a;
 
+/// Single-slot CCID §5.3.1. Control requests must never need the card mutex:
+/// the command being aborted may hold it while waiting for presence.
+#[derive(Default)]
+pub(crate) struct Abort {
+    sequence: Mutex<Option<u8>>,
+    control_received: Condvar,
+}
+
+impl Abort {
+    pub(crate) fn request(&self, sequence: u8) {
+        *self.sequence.lock().unwrap() = Some(sequence);
+        self.control_received.notify_one();
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.sequence.lock().unwrap().is_some()
+    }
+
+    /// An abort can arrive after the APDU returns, while the caller waits
+    /// for durability. Suppress both the payload and any reboot signal.
+    pub(crate) fn intercept(&self, reply: &mut Vec<u8>) -> bool {
+        if reply[0] != RDR_TO_PC_DATA_BLOCK || reply[5] != 0 || !self.pending() {
+            return false;
+        }
+        // A per-frame check may already have suppressed this reply.
+        if reply[8] == CMD_ABORTED {
+            return true;
+        }
+        *reply = response(
+            RDR_TO_PC_DATA_BLOCK,
+            0,
+            reply[6],
+            STATUS_COMMAND_FAILED | (reply[7] & 3),
+            CMD_ABORTED,
+            0,
+            &[],
+        );
+        true
+    }
+
+    fn complete(&self, sequence: u8) -> bool {
+        // The host issues control before bulk, but the pipes are asynchronous.
+        // Bound the wait for a lone bulk command so it cannot wedge the slot.
+        let (mut pending, _) = self
+            .control_received
+            .wait_timeout_while(
+                self.sequence.lock().unwrap(),
+                Duration::from_millis(250),
+                |pending| pending.is_none(),
+            )
+            .unwrap();
+        if *pending != Some(sequence) {
+            return false;
+        }
+        *pending = None;
+        true
+    }
+}
+
 pub(crate) struct Device {
+    abort: Arc<Abort>,
     active: bool,
     present: bool,
     touch_eject: bool,
@@ -72,6 +135,7 @@ impl Device {
 
     fn with_card(card: Card) -> Self {
         Self {
+            abort: Arc::default(),
             active: false,
             present: true,
             touch_eject: false,
@@ -108,6 +172,10 @@ impl Device {
         self.card.take_persistent_applets()
     }
 
+    pub(crate) fn abort_handle(&self) -> Arc<Abort> {
+        self.abort.clone()
+    }
+
     fn set_powered(&mut self, active: bool) {
         self.active = active;
         self.card.reset();
@@ -119,6 +187,7 @@ impl Device {
     /// A CCID power command can share a transfer with the next command.
     pub(crate) fn start_generation(&mut self, insertion: bool) -> io::Result<()> {
         self.buffered.clear();
+        *self.abort.sequence.lock().unwrap() = None;
         if insertion {
             self.card.management().usb_power_on();
         }
@@ -258,7 +327,13 @@ impl Device {
                 break;
             }
             let message = self.buffered.drain(..total).collect::<Vec<_>>();
-            responses.push(self.handle(&message, clock, authorize, fido, send)?);
+            let mut reply = self.handle(&message, clock, authorize, fido, send)?;
+            // Check per frame before another command in the same transfer
+            // can complete an abort pair.
+            if self.abort.intercept(&mut reply) {
+                self.card.take_management_reboot();
+            }
+            responses.push(reply);
             if self.present
                 && message[5] == 0
                 && matches!(message[0], PC_TO_RDR_XFR_BLOCK | PC_TO_RDR_ICC_POWER_ON)
@@ -299,6 +374,57 @@ impl Device {
                 sequence,
                 ERROR_SLOT_NOT_EXIST,
                 "slot_not_present",
+            ));
+        }
+
+        if message_type == PC_TO_RDR_ABORT {
+            if !data.is_empty() {
+                return Ok(self.failed(
+                    RDR_TO_PC_SLOT_STATUS,
+                    slot,
+                    sequence,
+                    ERROR_BAD_LENGTH,
+                    "abort_length",
+                ));
+            }
+            if let Some(index) = (7..10).find(|&i| message[i] != 0) {
+                return Ok(self.failed(
+                    RDR_TO_PC_SLOT_STATUS,
+                    slot,
+                    sequence,
+                    index as u8,
+                    "abort_reserved",
+                ));
+            }
+            if !self.abort.complete(sequence) {
+                return Ok(self.failed(
+                    RDR_TO_PC_SLOT_STATUS,
+                    slot,
+                    sequence,
+                    CMD_ABORTED,
+                    "unmatched_abort",
+                ));
+            }
+            self.chained_command.clear();
+            self.pending_response.clear();
+            self.card.abort_exchange();
+            return Ok(response(
+                RDR_TO_PC_SLOT_STATUS,
+                slot,
+                sequence,
+                self.icc_status(),
+                0,
+                0,
+                &[],
+            ));
+        }
+        if self.abort.pending() {
+            return Ok(self.failed(
+                response_type(message_type),
+                slot,
+                sequence,
+                CMD_ABORTED,
+                "abort_pending",
             ));
         }
 
@@ -750,6 +876,7 @@ fn request_name(message_type: u8) -> &'static str {
         PC_TO_RDR_GET_PARAMETERS => "get_parameters",
         PC_TO_RDR_RESET_PARAMETERS => "reset_parameters",
         PC_TO_RDR_XFR_BLOCK => "xfr_block",
+        PC_TO_RDR_ABORT => "abort",
         PC_TO_RDR_SET_DATA_RATE_AND_CLOCK => "set_data_rate_and_clock",
         _ => "unknown",
     }
@@ -1110,9 +1237,65 @@ mod tests {
     }
 
     #[test]
+    fn abort_suppresses_a_completed_apdu_before_bulk_in() {
+        let mut card = Device::new(1);
+        card.receive(&request(PC_TO_RDR_ICC_POWER_ON, 1, [0; 3], &[]));
+        let select = [
+            vec![0, 0xa4, 4, 0, FIDO2_AID.len() as u8],
+            FIDO2_AID.to_vec(),
+        ]
+        .concat();
+        card.receive(&request(PC_TO_RDR_XFR_BLOCK, 2, [0; 3], &select));
+        let abort = card.abort_handle();
+        let transfer = request(PC_TO_RDR_XFR_BLOCK, 3, [0; 3], &[0x80, 0x10, 0, 0, 1, 4]);
+        let bulk = request(PC_TO_RDR_ABORT, 4, [0; 3], &[]);
+        let replies = card.receive_with_fido(&[transfer, bulk].concat(), &mut |_, _| {
+            abort.request(4);
+            vec![0, 0xa0]
+        });
+        assert_eq!(replies[0], [0x80, 0, 0, 0, 0, 0, 3, 0x40, CMD_ABORTED, 0]);
+        assert_eq!(replies[1], [0x81, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
+        assert!(!abort.pending());
+    }
+
+    #[test]
+    fn abort_requires_a_valid_pair_and_discards_transfer_chains() {
+        let mut card = Device::new(1);
+        card.receive(&request(PC_TO_RDR_ICC_POWER_ON, 1, [0; 3], &[]));
+        card.receive(&request(PC_TO_RDR_XFR_BLOCK, 2, [0, 1, 0], &[0, 0xa4]));
+        let abort = request(PC_TO_RDR_ABORT, 0, [0; 3], &[]);
+        assert_eq!(card.receive(&abort)[0][7], STATUS_COMMAND_FAILED);
+        card.abort.request(0);
+        let mut bad_slot = abort.clone();
+        bad_slot[5] = 1;
+        assert_eq!(card.receive(&bad_slot)[0][8], ERROR_SLOT_NOT_EXIST);
+        assert_eq!(
+            card.receive(&request(PC_TO_RDR_ABORT, 0, [0; 3], &[1]))[0][8],
+            ERROR_BAD_LENGTH
+        );
+        assert_eq!(
+            card.receive(&request(PC_TO_RDR_ABORT, 0, [0, 1, 0], &[]))[0][8],
+            8
+        );
+        assert!(card.abort.pending());
+        assert_eq!(card.receive(&abort)[0][7], STATUS_ICC_ACTIVE);
+        assert_eq!(
+            card.receive(&request(PC_TO_RDR_XFR_BLOCK, 3, [0, 2, 0], &[4]))[0][8],
+            ERROR_BAD_LEVEL_PARAMETER
+        );
+        card.first_response_block(0, 4, vec![0; MAX_CCID_RESPONSE_PAYLOAD + 1]);
+        card.abort.request(0);
+        assert_eq!(card.receive(&abort)[0][7], STATUS_ICC_ACTIVE);
+        assert_eq!(
+            card.receive(&request(PC_TO_RDR_XFR_BLOCK, 5, [0, 0x10, 0], &[]))[0][8],
+            ERROR_BAD_LEVEL_PARAMETER
+        );
+    }
+
+    #[test]
     fn rejects_unknown_commands_with_diagnostics_response() {
         let mut device = Device::new(1);
-        let response = device.receive(&request(0x72, 9, [0, 0, 0], &[]));
+        let response = device.receive(&request(0x7f, 9, [0, 0, 0], &[]));
         assert_eq!(response[0][0], RDR_TO_PC_SLOT_STATUS);
         assert_eq!(
             response[0][7] & STATUS_COMMAND_FAILED,

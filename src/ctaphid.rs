@@ -1,6 +1,7 @@
 //! CTAPHID packet framing for the FIDO HID gadget transport.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use virtual_yubikey_core::{DeviceProfile, Management};
 
 pub(crate) const REPORT_SIZE: usize = 64;
@@ -8,6 +9,7 @@ const INIT_DATA_SIZE: usize = 57;
 const CONT_DATA_SIZE: usize = 59;
 const MAX_MESSAGE_SIZE: usize = INIT_DATA_SIZE + 128 * CONT_DATA_SIZE;
 
+const FRAGMENT_TIMEOUT: Duration = Duration::from_millis(500);
 const BROADCAST_CHANNEL: u32 = u32::MAX;
 const CMD_PING: u8 = 0x01;
 const CMD_MSG: u8 = 0x03;
@@ -23,6 +25,7 @@ const ERR_INVALID_CMD: u8 = 0x01;
 const ERR_INVALID_PAR: u8 = 0x02;
 const ERR_INVALID_LEN: u8 = 0x03;
 const ERR_INVALID_SEQ: u8 = 0x04;
+const ERR_MSG_TIMEOUT: u8 = 0x05;
 const ERR_CHANNEL_BUSY: u8 = 0x06;
 const ERR_INVALID_CHANNEL: u8 = 0x0b;
 
@@ -37,6 +40,7 @@ pub(crate) enum KeepaliveStatus {
 
 #[derive(Debug)]
 struct Transaction {
+    deadline: Instant,
     channel: u32,
     command: u8,
     length: usize,
@@ -81,6 +85,18 @@ impl Device {
         std::mem::take(&mut self.management_changed)
     }
 
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.transaction.as_ref().map(|tx| tx.deadline)
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) -> Option<[u8; REPORT_SIZE]> {
+        if now < self.deadline()? {
+            return None;
+        }
+        let expired = self.transaction.take()?;
+        Some(error_report(expired.channel, ERR_MSG_TIMEOUT))
+    }
+
     pub(crate) fn receive<F>(
         &mut self,
         report: &[u8; REPORT_SIZE],
@@ -95,13 +111,18 @@ impl Device {
         }
 
         let Some(transaction) = self.transaction.as_mut() else {
-            return encode_message(channel, CMD_ERROR, &[ERR_INVALID_SEQ]);
+            // A late continuation after a timeout has no transaction to resume.
+            return Vec::new();
         };
-        if transaction.channel != channel || report[4] != transaction.next_sequence {
+        if transaction.channel != channel {
+            return Vec::new();
+        }
+        if report[4] != transaction.next_sequence {
             self.transaction = None;
             return encode_message(channel, CMD_ERROR, &[ERR_INVALID_SEQ]);
         }
 
+        transaction.deadline = Instant::now() + FRAGMENT_TIMEOUT;
         transaction.next_sequence = transaction.next_sequence.wrapping_add(1);
         let remaining = transaction.length.saturating_sub(transaction.payload.len());
         transaction
@@ -131,13 +152,26 @@ impl Device {
     {
         let command = report[4] & 0x7f;
         let length = usize::from(u16::from_be_bytes([report[5], report[6]]));
-        if length > MAX_MESSAGE_SIZE {
-            return encode_message(channel, CMD_ERROR, &[ERR_INVALID_LEN]);
+        // CANCEL only applies while executing CBOR, never during assembly.
+        if command == CMD_CANCEL {
+            return Vec::new();
         }
-        if let Some(active) = &self.transaction
-            && active.channel != channel
+        if let Some(active) = &self.transaction {
+            if active.channel != channel {
+                return encode_message(channel, CMD_ERROR, &[ERR_CHANNEL_BUSY]);
+            }
+            if command != CMD_INIT {
+                self.transaction = None;
+                return encode_message(channel, CMD_ERROR, &[ERR_INVALID_SEQ]);
+            }
+        }
+        if !(self.channels.contains(&channel)
+            || channel == BROADCAST_CHANNEL && command == CMD_INIT)
         {
-            return encode_message(channel, CMD_ERROR, &[ERR_CHANNEL_BUSY]);
+            return encode_message(channel, CMD_ERROR, &[ERR_INVALID_CHANNEL]);
+        }
+        if length > MAX_MESSAGE_SIZE || command == CMD_INIT && length != 8 {
+            return encode_message(channel, CMD_ERROR, &[ERR_INVALID_LEN]);
         }
         self.transaction = None;
 
@@ -148,6 +182,7 @@ impl Device {
         }
 
         self.transaction = Some(Transaction {
+            deadline: Instant::now() + FRAGMENT_TIMEOUT,
             channel,
             command,
             length,
@@ -168,15 +203,10 @@ impl Device {
         F: FnMut(virtual_yubikey_core::FidoProtocol, &[u8]) -> Vec<u8>,
     {
         if command == CMD_INIT {
-            if payload.len() != 8 {
-                return encode_message(channel, CMD_ERROR, &[ERR_INVALID_LEN]);
-            }
             let assigned = if channel == BROADCAST_CHANNEL {
                 self.allocate_channel()
-            } else if self.channels.contains(&channel) {
-                channel
             } else {
-                return encode_message(channel, CMD_ERROR, &[ERR_INVALID_CHANNEL]);
+                channel
             };
             let mut response = Vec::with_capacity(17);
             response.extend_from_slice(payload);
@@ -195,10 +225,6 @@ impl Device {
                 },
             );
             return encode_message(channel, CMD_INIT, &response);
-        }
-
-        if channel == BROADCAST_CHANNEL || !self.channels.contains(&channel) {
-            return encode_message(channel, CMD_ERROR, &[ERR_INVALID_CHANNEL]);
         }
 
         match command {
@@ -236,8 +262,6 @@ impl Device {
                 Err(0x6f00) => encode_message(channel, CMD_ERROR, &[0x7f]),
                 Err(_) => encode_message(channel, CMD_ERROR, &[ERR_INVALID_PAR]),
             },
-            CMD_CANCEL if payload.is_empty() => Vec::new(),
-            CMD_CANCEL => encode_message(channel, CMD_ERROR, &[ERR_INVALID_LEN]),
             _ => encode_message(channel, CMD_ERROR, &[ERR_INVALID_CMD]),
         }
     }
@@ -286,10 +310,39 @@ pub(crate) fn keepalive(channel: u32, status: KeepaliveStatus) -> [u8; REPORT_SI
     encode_message(channel, CMD_KEEPALIVE, &[status as u8])[0]
 }
 
-pub(crate) fn is_cancel(report: &[u8; REPORT_SIZE], channel: u32) -> bool {
-    u32::from_be_bytes(report[0..4].try_into().unwrap()) == channel
-        && report[4] == (CMD_CANCEL | 0x80)
-        && report[5..7] == [0, 0]
+fn error_report(channel: u32, error: u8) -> [u8; REPORT_SIZE] {
+    encode_message(channel, CMD_ERROR, &[error])[0]
+}
+
+pub(crate) enum DuringCommand {
+    Ignore,
+    Respond([u8; REPORT_SIZE]),
+    Cancel,
+    Resync,
+}
+
+/// Arbitrate reports while the active CBOR operation owns the channel.
+pub(crate) fn during_command(report: &[u8; REPORT_SIZE], channel: u32) -> DuringCommand {
+    let sender = u32::from_be_bytes(report[..4].try_into().unwrap());
+    if report[4] & 0x80 == 0 {
+        return DuringCommand::Ignore;
+    }
+    // CTAPHID_CANCEL never receives a reply of its own, even on an idle CID.
+    if report[4] == (CMD_CANCEL | 0x80) {
+        return if sender == channel && report[5..7] == [0, 0] {
+            DuringCommand::Cancel
+        } else {
+            DuringCommand::Ignore
+        };
+    }
+    if sender != channel {
+        return DuringCommand::Respond(error_report(sender, ERR_CHANNEL_BUSY));
+    }
+    match (report[4] & 0x7f, report[5], report[6]) {
+        (CMD_INIT, 0, 8) => DuringCommand::Resync,
+        (CMD_INIT, _, _) => DuringCommand::Respond(error_report(sender, ERR_INVALID_LEN)),
+        _ => DuringCommand::Respond(error_report(sender, ERR_CHANNEL_BUSY)),
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +446,40 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_messages_are_isolated_and_expire() {
+        let mut device = device();
+        let mut receive =
+            |report: &[u8; REPORT_SIZE]| device.receive(report, |_, _| unreachable!());
+        let init = initial(BROADCAST_CHANNEL, CMD_INIT, b"12345678");
+        let a = assigned_channel(&receive(&init));
+        let b = assigned_channel(&receive(&init));
+        let ping = encode_message(a, CMD_PING, &[42; 90]);
+        let other = encode_message(b, CMD_PING, &[7; 90]);
+        assert!(receive(&ping[0]).is_empty());
+        assert!(receive(&initial(a, CMD_CANCEL, &[])).is_empty());
+        assert!(receive(&initial(b, CMD_CANCEL, &[])).is_empty());
+        assert_eq!(receive(&other[0]), [error_report(b, ERR_CHANNEL_BUSY)]);
+        assert!(receive(&other[1]).is_empty());
+        assert_eq!(receive(&ping[1]), ping);
+        assert!(receive(&ping[0]).is_empty());
+        let deadline = device.deadline().unwrap();
+        assert!(device.expire(deadline - Duration::from_millis(1)).is_none());
+        assert_eq!(
+            device.expire(deadline),
+            Some(error_report(a, ERR_MSG_TIMEOUT))
+        );
+        assert!(device.expire(deadline).is_none());
+        assert!(device.receive(&ping[1], |_, _| unreachable!()).is_empty());
+        assert!(device.receive(&other[0], |_, _| unreachable!()).is_empty());
+        let sync = initial(b, CMD_INIT, b"resync!!");
+        assert_eq!(
+            assigned_channel(&device.receive(&sync, |_, _| unreachable!())),
+            b
+        );
+        assert!(device.deadline().is_none());
+    }
+
+    #[test]
     fn rejects_commands_on_unallocated_channels() {
         let mut device = device();
         let response = device.receive(&initial(7, CMD_CBOR, &[4]), |_, _| unreachable!());
@@ -433,8 +520,14 @@ mod tests {
         assert_eq!(&presence[..8], &[1, 2, 3, 4, 0xbb, 0, 1, 2]);
 
         let cancel = initial(channel, CMD_CANCEL, &[]);
-        assert!(is_cancel(&cancel, channel));
-        assert!(!is_cancel(&cancel, channel + 1));
+        assert!(matches!(
+            during_command(&cancel, channel),
+            DuringCommand::Cancel
+        ));
+        assert!(matches!(
+            during_command(&cancel, channel + 1),
+            DuringCommand::Ignore
+        ));
     }
 
     #[test]

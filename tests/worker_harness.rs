@@ -7,6 +7,8 @@ use std::{
 };
 use usb_gadget_harness::{Harness, Kind, Resource, TestDirectory, UsbBusEvent};
 
+const TEST_PERSISTENCE: &str = "VIRTUAL_YUBIKEY_TEST_PERSISTENCE";
+const HID_KEEPALIVE: u8 = 0x3b;
 const HID_OUT: u8 = 0x03;
 const HID_IN: u8 = 0x83;
 const CCID_OUT: u8 = 0x01;
@@ -14,7 +16,11 @@ const CCID_IN: u8 = 0x81;
 
 fn launch(directory: &TestDirectory) -> Harness {
     let mut command = Command::new(env!("CARGO_BIN_EXE_virtual-yubikey-worker"));
-    command.args(["--serial", "12345678", "--persistence", "immediate"]);
+    command.args(["--serial", "12345678"]);
+    // Exercise the shipped default unless the test run selects immediate writes.
+    if let Some(mode) = std::env::var_os(TEST_PERSISTENCE) {
+        command.arg("--persistence").arg(mode);
+    }
     Harness::spawn(
         &mut command,
         directory,
@@ -65,11 +71,11 @@ fn send_hid(worker: &Harness, channel: u32, command: u8, payload: &[u8]) {
         worker.endpoint(HID_OUT).unwrap().send(&report).unwrap();
     }
 }
-fn receive_hid(worker: &Harness, channel: u32, command: u8) -> Vec<u8> {
+fn receive_hid_message(worker: &Harness) -> (u32, u8, Vec<u8>) {
     let first = worker.endpoint(HID_IN).unwrap().receive().unwrap();
     assert_eq!(first.len(), 64);
-    assert_eq!(&first[..4], &channel.to_be_bytes());
-    assert_eq!(first[4], command | 0x80);
+    let channel = u32::from_be_bytes(first[..4].try_into().unwrap());
+    assert_ne!(first[4] & 0x80, 0);
     let length = u16::from_be_bytes([first[5], first[6]]) as usize;
     let mut payload = first[7..7 + length.min(57)].to_vec();
     let mut sequence = 0;
@@ -82,6 +88,11 @@ fn receive_hid(worker: &Harness, channel: u32, command: u8) -> Vec<u8> {
         payload.extend_from_slice(&report[5..5 + count]);
         sequence += 1;
     }
+    (channel, first[4] & 0x7f, payload)
+}
+fn receive_hid(worker: &Harness, channel: u32, command: u8) -> Vec<u8> {
+    let (sender, kind, payload) = receive_hid_message(worker);
+    assert_eq!((sender, kind), (channel, command));
     payload
 }
 fn hid(worker: &Harness, channel: u32, command: u8, payload: &[u8]) -> Vec<u8> {
@@ -105,9 +116,25 @@ fn ccid_request(kind: u8, sequence: u8, payload: &[u8]) -> Vec<u8> {
     request.extend_from_slice(payload);
     request
 }
-fn receive_ccid(worker: &Harness, sequence: u8) -> Vec<u8> {
+fn send_ccid(worker: &Harness, kind: u8, seq: u8, payload: &[u8]) {
+    worker
+        .endpoint(CCID_OUT)
+        .unwrap()
+        .send(&ccid_request(kind, seq, payload))
+        .unwrap();
+}
+
+fn ccid(worker: &Harness, kind: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+    send_ccid(worker, kind, seq, payload);
+    receive_ccid(worker, seq)
+}
+
+fn receive_ccid_frame(worker: &Harness, sequence: u8, deadline: Option<Instant>) -> Vec<u8> {
     loop {
         let response = worker.endpoint(CCID_IN).unwrap().receive().unwrap();
+        if let Some(deadline) = deadline {
+            assert!(Instant::now() < deadline, "{}", worker.logs());
+        }
         if response.is_empty() {
             continue;
         }
@@ -117,13 +144,18 @@ fn receive_ccid(worker: &Harness, sequence: u8) -> Vec<u8> {
             u32::from_le_bytes(response[1..5].try_into().unwrap()) as usize,
             response.len() - 10
         );
-        if response[7] & 0xc0 == 0x80 {
-            continue;
-        } // Real worker keepalive.
-        assert_eq!(response[7] & 0xc0, 0);
-        return response;
+        if response[7] & 0xc0 != 0x80 {
+            return response;
+        }
     }
 }
+
+fn receive_ccid(worker: &Harness, sequence: u8) -> Vec<u8> {
+    let response = receive_ccid_frame(worker, sequence, None);
+    assert_eq!(response[7] & 0xc0, 0);
+    response
+}
+
 fn u2f_apdu(instruction: u8, p1: u8, data: &[u8]) -> Vec<u8> {
     let mut apdu = vec![0, instruction, p1, 0, 0];
     apdu.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -151,12 +183,7 @@ fn real_worker_routes_hid_ccid_control_and_bus_lifecycle() {
     assert_eq!(version, b"U2F_V2\x90\x00");
     let info = hid(&worker, channel, 0x10, &[4]);
     assert_eq!(info[0], 0); // CTAP GetInfo.
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(0x62, 1, &[]))
-        .unwrap();
-    let atr = receive_ccid(&worker, 1);
+    let atr = ccid(&worker, 0x62, 1, &[]);
     assert_eq!(atr[0], 0x80);
     assert_eq!(atr[10], 0x3b);
     let aid = virtual_yubikey_core::MANAGEMENT_AID;
@@ -182,6 +209,72 @@ fn real_worker_routes_hid_ccid_control_and_bus_lifecycle() {
     barrier(&mut worker);
     assert_eq!(worker.endpoint(0x82).unwrap().receive().unwrap(), [0x50, 3]);
     assert_eq!(hid(&worker, channel, 1, b"enabled again"), b"enabled again");
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn hid_recovers_when_a_fragmented_request_is_abandoned() {
+    let directory = TestDirectory::new().unwrap();
+    let worker = ready(&directory);
+    let a = init(&worker);
+    let b = init(&worker);
+    let mut fragment = [0; 64];
+    fragment[..4].copy_from_slice(&a.to_be_bytes());
+    fragment[4] = 0x81;
+    fragment[6] = 100;
+    worker.endpoint(HID_OUT).unwrap().send(&fragment).unwrap();
+    send_hid(&worker, b, 1, b"busy");
+    assert_eq!(receive_hid(&worker, b, 0x3f), [6]);
+    // No more OUT traffic is needed to expire the partial message.
+    assert_eq!(receive_hid(&worker, a, 0x3f), [5]);
+    assert_eq!(hid(&worker, b, 1, b"ready"), b"ready");
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn hid_wait_arbitrates_cancel_and_resynchronization() {
+    let directory = TestDirectory::new().unwrap();
+    let worker = ready(&directory);
+    let a = init(&worker);
+    let b = init(&worker);
+    let after_keepalives = |channel, command| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (sender, kind, payload) = receive_hid_message(&worker);
+            assert!(Instant::now() < deadline, "{}", worker.logs());
+            if kind != HID_KEEPALIVE {
+                assert_eq!((sender, kind), (channel, command));
+                return payload;
+            }
+            assert_eq!(sender, a);
+            assert_eq!(payload, [2]);
+        }
+    };
+    send_hid(&worker, a, 0x10, &[0x0b]);
+    assert_eq!(receive_hid(&worker, a, HID_KEEPALIVE), [2]);
+    send_hid(&worker, b, 1, b"busy");
+    assert_eq!(after_keepalives(b, 0x3f), [6]);
+    // Neither an unrelated nor a malformed CANCEL interrupts the command.
+    send_hid(&worker, b, 0x11, &[]);
+    let short_cancel = [&a.to_be_bytes()[..], &[0x91, 0, 0]].concat();
+    worker
+        .endpoint(HID_OUT)
+        .unwrap()
+        .send(&short_cancel)
+        .unwrap();
+    send_hid(&worker, a, 0x11, &[1]);
+    send_hid(&worker, b, 1, b"still busy");
+    assert_eq!(after_keepalives(b, 0x3f), [6]);
+    send_hid(&worker, a, 0x11, &[]);
+    assert_eq!(after_keepalives(a, 0x10), [0x2d]);
+    send_hid(&worker, a, 0x10, &[0x0b]);
+    assert_eq!(receive_hid(&worker, a, HID_KEEPALIVE), [2]);
+    send_hid(&worker, a, 6, b"newnonce");
+    let reply = after_keepalives(a, 6);
+    assert_eq!(&reply[..8], b"newnonce");
+    assert_eq!(&reply[8..12], &a.to_be_bytes());
+    assert!(!directory.runtime().join("touch.sock").exists());
+    assert_eq!(hid(&worker, b, 1, b"ready"), b"ready");
     worker.shutdown().unwrap();
 }
 
@@ -249,6 +342,38 @@ fn reinsert(worker: &mut Harness) {
 }
 
 #[test]
+fn openpgp_updates_reach_disk_on_eject_and_survive_restart() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    let path = directory.state().join("openpgp-12345678.cbor");
+    let original = std::fs::read(&path).unwrap();
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::OPENPGP_AID);
+    let admin = [&[0, 0x20, 0, 0x83, 8][..], b"12345678"].concat();
+    assert!(ccid(&worker, 0x6f, 3, &admin).ends_with(&[0x90, 0]));
+    let write = [0, 0xda, 0x5f, 0x2d, 2, b's', b'v'];
+    assert!(ccid(&worker, 0x6f, 4, &write).ends_with(&[0x90, 0]));
+    if std::env::var(TEST_PERSISTENCE).as_deref() == Ok("immediate") {
+        assert_ne!(std::fs::read(&path).unwrap(), original);
+    }
+    eject(&mut worker);
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+    assert!(worker.terminate().unwrap().success());
+    drop(worker);
+    let worker = ready(&directory);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::OPENPGP_AID);
+    let template = ccid(&worker, 0x6f, 3, &[0, 0xca, 0, 0x65, 0]);
+    assert!(template.ends_with(&[0x90, 0]));
+    assert!(
+        template[10..]
+            .windows(5)
+            .any(|field| field == [0x5f, 0x2d, 2, b's', b'v'])
+    );
+    worker.shutdown().unwrap();
+}
+
+#[test]
 fn ejected_worker_honors_sigterm() {
     let directory = TestDirectory::new().unwrap();
     let mut worker = ready(&directory);
@@ -260,20 +385,10 @@ fn ejected_worker_honors_sigterm() {
 fn reinserted_ccid_starts_inactive() {
     let directory = TestDirectory::new().unwrap();
     let mut worker = ready(&directory);
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(0x62, 1, &[]))
-        .unwrap();
-    assert_eq!(receive_ccid(&worker, 1)[7], 0);
+    assert_eq!(ccid(&worker, 0x62, 1, &[])[7], 0);
     eject(&mut worker);
     reinsert(&mut worker);
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(0x65, 2, &[]))
-        .unwrap();
-    assert_eq!(receive_ccid(&worker, 2)[7], 1);
+    assert_eq!(ccid(&worker, 0x65, 2, &[])[7], 1);
     worker.shutdown().unwrap();
 }
 
@@ -289,12 +404,10 @@ fn reinserted_ccid_discards_partial_frames() {
     receive_ccid(&worker, 1);
     eject(&mut worker);
     reinsert(&mut worker);
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(0x62, 3, &[]))
-        .unwrap();
-    assert_eq!(&receive_ccid(&worker, 3)[10..], virtual_yubikey_core::ATR);
+    assert_eq!(
+        &ccid(&worker, 0x62, 3, &[])[10..],
+        virtual_yubikey_core::ATR
+    );
     worker.shutdown().unwrap();
 }
 
@@ -356,15 +469,6 @@ fn configuration_rejection_exits_the_real_worker() {
         .unwrap();
     assert!(!worker.wait_for_exit().unwrap().success());
     assert!(worker.logs().contains("test rejection"));
-}
-
-fn ccid(worker: &Harness, kind: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(kind, seq, payload))
-        .unwrap();
-    receive_ccid(worker, seq)
 }
 
 fn select_applet(worker: &Harness, seq: u8, aid: &[u8]) {
@@ -544,6 +648,99 @@ fn nfc_configuration_is_shared_but_restriction_ends_at_usb_reinsertion() {
     worker.shutdown().unwrap();
 }
 
+fn wait_for_prompt(worker: &Harness, directory: &TestDirectory) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !directory.runtime().join("touch.sock").exists() {
+        assert!(Instant::now() < deadline, "{}", worker.logs());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn abort_control(worker: &mut Harness, sequence: u8) {
+    assert_eq!(
+        worker
+            .control([0x21, 1, 0, sequence, 1, 0, 0, 0], &[])
+            .unwrap(),
+        [1]
+    );
+}
+
+fn aborted(worker: &Harness, kind: u8, sequence: u8) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        receive_ccid_frame(worker, sequence, Some(deadline)),
+        [kind, 0, 0, 0, 0, 0, sequence, 0x40, 0xff, 0]
+    );
+}
+
+#[test]
+fn ccid_abort_interrupts_fido_and_requires_the_matching_bulk_command() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::FIDO2_AID);
+    let selection = [0x80, 0x10, 0, 0, 1, 0x0b];
+    send_ccid(&worker, 0x6f, 3, &selection);
+    wait_for_prompt(&worker, &directory);
+    for bad in [[0x21, 1, 1, 9, 1, 0, 0, 0], [0x21, 1, 0, 9, 0, 0, 0, 0]] {
+        assert_eq!(worker.control(bad, &[]).unwrap(), [0]);
+    }
+    // The abort pair uses its own sequence, independent of the interrupted APDU.
+    abort_control(&mut worker, 9);
+    aborted(&worker, 0x80, 3);
+    assert!(!directory.runtime().join("touch.sock").exists());
+    for (kind, seq) in [(0x72, 8), (0x65, 4)] {
+        send_ccid(&worker, kind, seq, &[]);
+        aborted(&worker, 0x81, seq);
+    }
+    assert_eq!(
+        ccid(&worker, 0x72, 9, &[]),
+        [0x81, 0, 0, 0, 0, 0, 9, 0, 0, 0]
+    );
+    assert_eq!(ccid(&worker, 0x6f, 10, &[0x80, 0x10, 0, 0, 1, 4])[10], 0);
+    assert_eq!(hid(&worker, init(&worker), 0x10, &[4])[0], 0);
+    abort_control(&mut worker, 11);
+    eject(&mut worker);
+    reinsert(&mut worker);
+    assert_eq!(ccid(&worker, 0x65, 12, &[])[7], 1);
+    worker.shutdown().unwrap();
+}
+
+const CALCULATE_HOTP: &[u8] = &[0, 0xa2, 0, 1, 5, 0x71, 1, b't', 0x74, 0];
+
+fn put_touch_hotp(worker: &Harness, seq: u8) {
+    let put = [
+        &[0, 1, 0, 0, 29, 0x71, 1, b't', 0x73, 22, 0x11, 6][..],
+        b"12345678901234567890",
+        &[0x78, 2],
+    ]
+    .concat();
+    assert!(ccid(worker, 0x6f, seq, &put).ends_with(&[0x90, 0]));
+}
+
+#[test]
+fn ccid_abort_leaves_touch_protected_hotp_unconsumed() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    ccid(&worker, 0x62, 1, &[]);
+    select_applet(&worker, 2, &virtual_yubikey_core::OATH_AID);
+    put_touch_hotp(&worker, 3);
+    send_ccid(&worker, 0x6f, 4, CALCULATE_HOTP);
+    wait_for_prompt(&worker, &directory);
+    abort_control(&mut worker, 5);
+    send_ccid(&worker, 0x72, 5, &[]);
+    aborted(&worker, 0x80, 4);
+    assert_eq!(receive_ccid(&worker, 5)[0], 0x81);
+    send_ccid(&worker, 0x6f, 6, CALCULATE_HOTP);
+    wait_for_prompt(&worker, &directory);
+    worker.set_input("touch-button", true).unwrap();
+    assert_eq!(
+        &receive_ccid(&worker, 6)[10..],
+        &[0x76, 5, 6, 0x4c, 0x93, 0xcf, 0x18, 0x90, 0]
+    );
+    worker.shutdown().unwrap();
+}
+
 #[test]
 fn touch_eject_distinguishes_idle_button_from_applet_presence_and_times_out() {
     let directory = TestDirectory::new().unwrap();
@@ -562,38 +759,16 @@ fn touch_eject_distinguishes_idle_button_from_applet_presence_and_times_out() {
     assert!(ccid(&worker, 0x6f, 3, &[0, 0x1c, 0, 0, 5, 4, 3, 2, 0, 0x20]).ends_with(&[0x90, 0]));
     assert_eq!(slot.receive().unwrap(), [0x50, 2]);
     assert_eq!(ccid(&worker, 0x65, 4, &[])[7], 2);
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(0x62, 5, &[]))
-        .unwrap();
-    assert_eq!(
-        worker.endpoint(CCID_IN).unwrap().receive().unwrap()[7],
-        0x42
-    );
+    send_ccid(&worker, 0x62, 5, &[]);
+    assert_eq!(receive_ccid_frame(&worker, 5, None)[7], 0x42);
     press();
     assert_eq!(slot.receive().unwrap(), [0x50, 3]);
     assert_eq!(ccid(&worker, 0x65, 6, &[])[7], 1);
     ccid(&worker, 0x62, 7, &[]);
     select_applet(&worker, 8, &virtual_yubikey_core::OATH_AID);
-    let put = [
-        &[0, 1, 0, 0, 29, 0x71, 1, b't', 0x73, 22, 0x11, 6][..],
-        b"12345678901234567890",
-        &[0x78, 2],
-    ]
-    .concat();
-    assert!(ccid(&worker, 0x6f, 9, &put).ends_with(&[0x90, 0]));
-    let calculate = [0, 0xa2, 0, 1, 5, 0x71, 1, b't', 0x74, 0];
-    worker
-        .endpoint(CCID_OUT)
-        .unwrap()
-        .send(&ccid_request(0x6f, 10, &calculate))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !directory.runtime().join("touch.sock").exists() {
-        assert!(Instant::now() < deadline, "{}", worker.logs());
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    put_touch_hotp(&worker, 9);
+    send_ccid(&worker, 0x6f, 10, CALCULATE_HOTP);
+    wait_for_prompt(&worker, &directory);
     press();
     assert!(receive_ccid(&worker, 10).ends_with(&[0x90, 0]));
     assert_eq!(ccid(&worker, 0x65, 11, &[])[7], 0);

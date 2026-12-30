@@ -1152,11 +1152,17 @@ impl VirtualYubiKey {
         self.reset();
     }
 
-    pub fn reset(&mut self) {
-        self.selected = None;
+    /// Discard unfinished APDU fragments and replies without a card power
+    /// cycle. Completed applet mutations and the selected AID are preserved.
+    pub fn abort_exchange(&mut self) {
         self.chained_command = None;
         self.presence_command = None;
         self.pending_response.clear();
+    }
+
+    pub fn reset(&mut self) {
+        self.selected = None;
+        self.abort_exchange();
         self.secure_channel.reset();
         self.piv.reset_connection();
         self.hsmauth.reset_connection();

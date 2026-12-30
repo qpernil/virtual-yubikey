@@ -37,6 +37,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --all-features
 
+      - name: Repeat worker process tests with immediate persistence
+        env:
+          VIRTUAL_YUBIKEY_TEST_PERSISTENCE: immediate
+        run: cargo test --locked --features worker-harness --test worker_harness
+
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
