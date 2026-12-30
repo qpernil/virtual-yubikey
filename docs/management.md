@@ -121,7 +121,9 @@ A nonzero auto-eject timeout starts at card insertion. Power-on and completed
 CCID transfers restart the inactivity interval. Slot-status polls do not.
 Ejection clears volatile card authorization and pending APDU state. Re-enabling
 a USB FIDO protocol or disabling touch-eject restores normal card presence.
-The HID Management path remains available while the slot is empty.
+HID Management remains available while the slot is empty only if the
+current USB layout still includes HID. With CCID alone, press the joystick
+to insert the card before issuing Management commands.
 
 The worker stores the OTP timeout and remote-wakeup flag for readback.
 It has no OTP challenge-response application and does not signal USB remote
@@ -133,9 +135,9 @@ wakeup. Neither setting changes applet touch deadlines.
 timeouts, device flags and configuration-lock verifier. Version 1 retains
 its USB mask and lock and uses factory defaults for the other fields.
 Missing files initialize with factory enablement
-only after existing applet records validate. Whole-device schema version 3
-includes Management state; versions 1–2 migrate with factory enablement and
-preserve existing applet images. USB and embedded hosts force configuration
+only after existing applet records validate. Whole-device snapshots include
+Management from version 3 and OATH from version 4. Versions 1–2 load with
+factory enablement and preserve existing applet images. USB and embedded hosts force configuration
 writes to durable storage before returning success, including in batched mode.
 Configuration writes do not rewrite credential files.
 

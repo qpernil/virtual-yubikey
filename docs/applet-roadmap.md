@@ -31,10 +31,9 @@ The core currently implements:
 - OpenPGP discovery, PIN lifecycle, persistent keys and certificates, RSA/ECC/
   Ed25519/X25519 operations, touch and factory reset.
 
-Yubico OTP, biometric verification, NFC transport and physical USB interface
-reconfiguration are outside the implemented scope. Management exposes NFC
-configuration over USB. See [Management](management.md) for which timeout
-and device flag settings affect the worker.
+Yubico OTP, biometric verification and NFC transport are outside the
+implemented scope. [Management](management.md) exposes NFC configuration
+over USB and can request re-enumeration with FIDO, CCID or both interfaces.
 
 The active priorities are:
 
@@ -222,7 +221,8 @@ validation before they can authorize the same administrative operations.
   validation. Hybrid KEMs retain their inseparable seed format.
 - Pass representative `yubico-piv-tool` workflows over USB CCID and preserve
   their transcripts as transport regression tests.
-- Add CCID abort handling and biometric policy events.
+- Qualify [CCID cancellation](../README.md#usb-request-recovery) with physical
+  host drivers and add biometric policy events.
 - Keep the `pkcs11rs` adapter and its full-cycle tests running against the
   shared core.
 

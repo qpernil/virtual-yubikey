@@ -385,7 +385,7 @@ def page_lifecycle(story):
         "service stop: clean -> supervisor exits",
     ]))
     story += [Spacer(1, 5 * mm)]
-    story.append(p("Serving means the worker has validated the endpoint map and initialized its protocol state. Only then does the supervisor bind the UDC. Virtual YubiKey receives five FunctionFS data endpoints: two FIDO interrupt endpoints and three CCID endpoints. There is no separate post-bind ConfigFS HID handoff."))
+    story.append(p("Serving means the worker has validated the endpoint map and initialized its protocol state. Only then does the supervisor bind the UDC. Virtual YubiKey receives two endpoints for FIDO HID, three for CCID or five for both. A Management reboot can replace that layout after the reply."))
     story.append(p("The supervisor retains ep0 and forwards lifecycle and setup records. The worker handles ordinary protocol traffic directly on its endpoint handles. Quiesce stops endpoint work and flushes durable state before a controlled teardown."))
     story.append(p("A valid replacement Configure unbinds, quiesces the old endpoints, rebuilds the USB generation and binds again within the same worker. Atomic replacement detaches for at least 250 ms; initial startup adds no dwell. Empty Configure keeps the worker detached indefinitely, including before its first personality. A later bind uses the worker-controlled ejection interval. Invalid replacement leaves the current generation serving."))
     story.append(p("Firmware reconnect uses this reconfiguration path. Worker exit or control EOF instead destroys the incarnation and starts a fresh process; service stop cleans up and exits."))
@@ -400,7 +400,7 @@ def page_data_paths(story):
         data_table(
             ["Device", "Kernel surface", "Worker traffic"],
             [
-                ["Virtual YubiKey", "FunctionFS HID + CCID", "FIDO reports and CCID data endpoints; setup over the control socket"],
+                ["Virtual YubiKey", "FunctionFS HID, CCID or both", "FIDO reports and CCID data endpoints; setup over the control socket"],
                 ["Virtual Trezor", "FunctionFS vendor interface", "64-byte interrupt OUT/IN packets; forwarded setup and lifecycle"],
                 ["Virtual YubiHSM", "FunctionFS vendor bulk interface", "Bulk request/response frames; forwarded setup and lifecycle"],
             ],
@@ -408,8 +408,8 @@ def page_data_paths(story):
         )
     )
     story += [Spacer(1, 5 * mm), p("Virtual YubiKey", "h2")]
-    story.append(p("The shared core implements Management, U2F/FIDO2, PIV, OpenPGP, YubiHSM Auth, and Issuer Security Domain. SCP03/SCP11a/b/c protects every selectable CCID applet. HID and CCID share one authenticator and persistent Management configuration; U2F and FIDO2 are independently enabled. Embedded readers share the core and six-record storage runtime, without the worker's physical-touch handling."))
-    story.append(p('The worker advertises manufacturer Yubico and product YubiKey Gadget FIDO+CCID. Host tools include browsers, ykman, yubico-piv-tool, GnuPG and pkcs11rs. See the <link href="https://github.com/qpernil/virtual-yubikey#usb-identity" color="#2076B8">README USB identity section</link> for descriptor rationale and host naming behavior.'))
+    story.append(p("USB and embedded readers share seven records for Management, U2F/FIDO2, PIV, OpenPGP, OATH, YubiHSM Auth and Issuer Security Domain. SCP03/SCP11a/b/c protects every selectable CCID applet. HID and CCID share one authenticator with independent U2F and FIDO2 settings."))
+    story.append(p('The default layout advertises manufacturer Yubico and product YubiKey Gadget FIDO+CCID. Host tools include browsers, ykman, yubico-piv-tool, GnuPG and pkcs11rs. See the <link href="https://github.com/qpernil/virtual-yubikey#usb-identity" color="#2076B8">README USB identity section</link> for descriptor rationale and host naming behavior.'))
     story += [Spacer(1, 2 * mm), p("Virtual Trezor", "h2")]
     story.append(p("The worker owns its USB personality and direct OUT/IN endpoint traffic. Named display and button resources are restricted to the profile's declared device and GPIO line groups. Upstream firmware composes the 128x64 framebuffer; button handling uses edge events and atomic snapshots. Orderly exit clears the display."))
     story += [Spacer(1, 2 * mm), p("Virtual YubiHSM", "h2")]
@@ -469,10 +469,10 @@ def page_pi(story):
 
 def page_framing_activity(story):
     story.extend(section("Framing and visible activity", "08 / worker scheduling"))
-    story.append(p("CCID and native YubiHSM use bulk endpoints, but their framing contracts differ. FIDO HID uses fixed interrupt reports and does not use bulk ZLP termination."))
+    story.append(p("CCID and native YubiHSM use bulk endpoints, but their framing contracts differ. FIDO HID uses fixed interrupt reports. Incomplete requests expire after 500 ms without a valid continuation. A same-channel INIT resynchronizes the transfer."))
     story += [p("CCID: length-directed OUT, terminated IN", "h2")]
     story.append(p("Virtual YubiKey reads the first header packet, then the exact remaining bytes declared by that header. It does not wait for an OUT zero-length packet (ZLP), and tolerates one if the host sends it. Packet-aligned IN responses end with a ZLP. One ordered response writer, with a bounded queue, allows OUT reception to continue while a response terminator waits for the host."))
-    story.append(p("CCID response chaining uses complete messages of at most 3071 bytes, below the advertised 3072-byte maximum, so a host reading that maximum consumes the short packet or ZLP in the same transfer."))
+    story.append(p("Chained replies stay below the 3072-byte limit so a full-size read consumes the terminator. Control ABORT interrupts a touch wait. A matching bulk Abort returns slot status before the next command."))
     story += [p("Native YubiHSM: aligned transfers use ZLPs", "h2")]
     story.append(p("Native YubiHSM uses a three-byte command/length header. Official clients send a ZLP after aligned OUT commands; the virtual worker sends one after aligned IN replies. The shared pkcs11rs client reads an extra USB packet beyond its 8192-byte frame ceiling, including when a caller supplies an exact-fit buffer. The worker's ordered IN writer keeps reception independent of a pending terminator."))
     story += [p("Activity never delays a command", "h2")]

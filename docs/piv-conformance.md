@@ -53,6 +53,25 @@ The resulting next-APDU behavior is also verified against YubiKey firmware
 `GENERAL AUTHENTICATE` APDU command chaining concerns a different transport
 mechanism.
 
+## PIN and touch policies
+
+A key defaults to PIN `Always` in 9C, `Never` in 9E and `Once` elsewhere.
+Touch defaults to `Never`. Omit a policy TLV to use its default. An explicit
+zero is invalid. Touch `Always` needs a fresh press and `Cached` shares a
+15-second cache across PIV slots only. The management key accepts touch
+`Never` (`FF`) or `Always` (`FE`) at authentication, and rejects `Cached` (`FD`).
+
+Successful PIN verification grants session access for `Once` and arms one
+`Always` use. The next successful private operation in any slot consumes
+that use. Other APDUs leave it armed. `VERIFY FF/80` clears PIN authorization
+without clearing management authentication. Reselecting PIV preserves both.
+Selecting another applet or starting SCP03/SCP11 clears both. Establishing
+a secure channel leaves the selected AID unchanged.
+
+The [USB worker](../README.md#usb-request-recovery) can interrupt a PIV
+touch wait through the CCID abort pair. This transport operation is
+separate from abandoning a management challenge with another APDU.
+
 ## Post-quantum PIV operations
 
 Standalone ML-DSA and ML-KEM use the wire encodings in

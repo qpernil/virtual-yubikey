@@ -7,7 +7,7 @@ Hostnames and device/account identifiers below are illustrative; replace them wi
 `virtual-yubikey` is an unprivileged device worker that makes a Raspberry Pi
 enumerate as a YubiKey-compatible test device with FIDO HID and CCID by default.
 FIDO/CTAP is available through both HID and the FIDO2 CCID applet; CCID also
-exposes YubiKey Management, PIV, OpenPGP, YubiHSM Auth, and the Issuer Security Domain.
+exposes YubiKey Management, PIV, OpenPGP, OATH, YubiHSM Auth, and the Issuer Security Domain.
 It is a software test double, not a security device:
 keys on a general-purpose Pi do not have the tamper, extraction, or side-channel
 protections of a real YubiKey.
@@ -20,7 +20,7 @@ state, worker-owned USB personality, and declarative launch profile.
 
 The logical device lives in
 the transport-neutral `virtual-yubikey-core` workspace crate, which implements
-YubiKey Management, PIV, OpenPGP, YubiHSM Auth, Issuer Security Domain, U2F, and CTAP 2.1
+YubiKey Management, PIV, OpenPGP, OATH, YubiHSM Auth, Issuer Security Domain, U2F, and CTAP 2.1
 behavior including GlobalPlatform secure messaging, PIN authorization,
 credential management, resident credentials, and `previewSign`.
 
@@ -90,14 +90,17 @@ remains Ed25519; the shared library also supports Ed448 for other consumers.
 
 ## Worker process tests on macOS and Linux
 
-With the documented sibling dependencies checked out, run:
+Check out the [sibling dependencies](#build-and-run). From this repository
+run the worker suite once with the default 500 ms batch interval and once
+with immediate writes.
 
 ```sh
 cargo test --locked --features worker-harness --test worker_harness
+VIRTUAL_YUBIKEY_TEST_PERSISTENCE=immediate cargo test --locked --features worker-harness --test worker_harness
 ```
 
 These tests launch the real worker executable through the separate
-[`usb-gadget-harness`](../usb-gadget-supervisor/crates/usb-gadget-harness)
+[`usb-gadget-harness`](https://github.com/qpernil/usb-gadget-supervisor/tree/main/crates/usb-gadget-harness)
 crate in `usb-gadget-supervisor`. The harness supplies FD 3 control messages,
 named local resources, and fresh endpoint handles. Production Linux builds use
 the real file, GPIO, and display APIs. The `worker-harness` build feature links
@@ -110,13 +113,12 @@ persistence use the production paths.
 
 Deployment builds omit `worker-harness`; `--all-features` includes the fake APIs.
 
-Coverage includes fragmented HID and CCID traffic, U2F/CTAP and APDU dispatch,
-USB control requests, explicit touch, credential-handle persistence across
-process restart, suspend/resume, disable/re-enable, rejection, and reinsertion.
-
-CI runs these process tests on macOS and Linux. Physical USB gadget operation
-still requires Linux; kernel, GPIO/display, browser, and host-driver qualification
-remain separate. Embedded integrations keep using the transport-independent
+CI runs both modes on macOS and Linux. The environment variable affects
+only the test launcher. Coverage includes [HID and CCID recovery](#usb-request-recovery),
+touch, U2F and OpenPGP persistence across restart, ejection, re-enumeration,
+configuration rejection, suspend/resume and disable/re-enable.
+Physical USB gadget operation requires Linux. Kernel, GPIO/display,
+browser and host-driver qualification remain separate. Embedded integrations keep using the transport-independent
 core directly. The harness adds no requirement to that API.
 
 The [native USB emulation proposal](https://github.com/qpernil/usb-gadget-supervisor/blob/main/docs/macos-usb-supervisor.md)
@@ -128,10 +130,10 @@ on the same Mac. The process harness does not expose a USB device to macOS.
 | Module | Responsibility |
 | --- | --- |
 | `../software-key-core` | Sibling path dependency providing protocol-neutral key ownership, signing, verification, key serialization, standard X.509 signing/SPKI adapters, symmetric helpers, RSA encodings, ECDH/X25519 agreement, ML-DSA and ML-KEM operations, and ARKG-P256 derivation shared with clients such as `pkcs11rs` |
-| `crates/virtual-yubikey-core` | Logical firmware: profile, ISO 7816 routing, shared secure messaging, and persistent FIDO, PIV, OpenPGP, YubiHSM Auth, and Security Domain state |
+| `crates/virtual-yubikey-core` | Logical firmware: profile, ISO 7816 routing, shared secure messaging, and persistent applet state |
 | `main.rs` | Worker startup and signal handling |
 | `cli.rs` | Log level and shared USB worker options from `usb_gadget_worker_io` |
-| `diagnostics.rs` | Structured, payload-safe logging |
+| `diagnostics.rs` | Structured logging with optional raw APDU traces |
 | `functionfs.rs` | Worker startup, supervisor control handling, and direct FunctionFS FIDO/CCID transports |
 | `ctaphid.rs` | CTAPHID channels, packet reassembly, command routing and response fragmentation |
 | `ccid.rs` | CCID framing, reader state, and smart-card activation |
@@ -212,12 +214,11 @@ its matching self-signed certificate in object `5FFF01`; imported user keys
 are not represented as device-generated by attestation. PIV state is atomically
 replaced as `piv-<serial>.cbor` in the configured state directory.
 
-This is a YubiKey-compatible PIV applet rather than a claim of complete PIV Card
-conformance. The exact standards boundary, YubiKey extensions, and current gaps
-are recorded in [`docs/piv-conformance.md`](docs/piv-conformance.md), including
-the [hardware-free YubiKit test](docs/piv-conformance.md#post-quantum-piv-operations). The
-remaining compatibility work includes CCID cancellation and simulated
-fingerprint policy.
+See [PIV standards and compatibility](docs/piv-conformance.md) for
+[PIN and touch policies](docs/piv-conformance.md#pin-and-touch-policies),
+[RFC 10073 composite signatures and YubiKit tests](docs/piv-conformance.md#post-quantum-piv-operations)
+and the limits of the contact-interface profile. Biometric verification is
+outside this profile.
 
 ## YubiHSM Auth development status
 
@@ -238,7 +239,8 @@ touch, while CCID time-extension frames keep the host transaction alive. ISO
 command chaining and `61xx`/`GET RESPONSE`
 response chaining are handled once in the shared APDU router rather than by the
 applet. The shared storage writer atomically replaces its
-`hsmauth-<serial>.cbor` record after mutations.
+`hsmauth-<serial>.cbor` record after mutations. See the
+[YubiHSM Auth command reference](https://docs.yubico.com/yesdk/users-manual/application-yubihsm-auth/commands/yubihsm-auth-commands.html).
 
 ## OATH
 
@@ -364,6 +366,13 @@ PIN changes invalidate it. Its secret also protects the encrypted device identif
 Protocol-1-only configurations use ordinary credential-management tokens.
 
 ## FIDO credential protection and configuration
+
+A discoverable registration occupies one of 100 slots. Re-registering the same
+RP ID and binary user ID replaces the previous discoverable credential, even
+at capacity. The new credential has a fresh ID and key. An exclusion match
+or failed registration leaves the previous credential intact. If a saved
+image has duplicates, the next successful registration for that account
+replaces them together. Non-discoverable credentials remain independent.
 
 The [CTAP 2.1](https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-20210615.html)
 `credProtect` extension sets the policy for each credential. Registration signs
@@ -534,8 +543,12 @@ A Pi 4 normally reports `fe980000.usb`.
 
 ## Build and run
 
-Place this repository beside the supervisor and `display-backends` checkouts,
-then build both binaries from their common parent directory:
+Place `virtual-yubikey` beside these sibling checkouts. The worker uses
+[`software-key-core`](https://github.com/qpernil/software-key-core),
+[`display-backends`](https://github.com/qpernil/display-backends) and the worker
+crates in [`usb-gadget-supervisor`](https://github.com/qpernil/usb-gadget-supervisor).
+The supervisor also requires [`raspberry-pi-i2c-target`](https://github.com/qpernil/raspberry-pi-i2c-target).
+Build both binaries from the common parent directory.
 
 ```sh
 cargo build --release --locked --manifest-path virtual-yubikey/Cargo.toml \
@@ -543,256 +556,83 @@ cargo build --release --locked --manifest-path virtual-yubikey/Cargo.toml \
 cargo build --release --locked --manifest-path usb-gadget-supervisor/Cargo.toml
 ```
 
-The worker is not launched directly. The generic supervisor reads the
-root-owned schema-1 launch profile and starts the worker with a private
-`SOCK_SEQPACKET` control channel on FD 3. The worker publishes its complete
-FIDO HID plus CCID `UsbPersonality` as typed CBOR. The supervisor validates and
-logs it, creates the ConfigFS/FunctionFS generation, and transfers the five
-actual data-endpoint files with `SCM_RIGHTS`.
+Launch the worker through the [supervisor service](#install-as-a-service).
+The supervisor reads the root-owned profile and passes resources over a
+private control socket on FD 3. The worker publishes the
+[USB layout](#usb-identity) as CBOR. The supervisor configures
+FunctionFS and passes endpoint files with `SCM_RIGHTS`. FIDO uses two
+endpoints, CCID uses three and the composite device uses five. The worker
+reads and writes these endpoints directly.
 
-The main worker thread owns that control channel and handles USB setup and bus
-lifecycle records. A CCID thread blocks directly on CCID OUT and writes CCID
-IN. FIDO has a blocking OUT reader so cancellation reports remain observable
-while its application thread is processing a command or waiting for touch.
-Each endpoint helper waits for the supervisor's first `Enable` activation. If
-FunctionFS cancels an operation on disable or unbind, the helper parks until a
-strictly newer activation or quiescence instead of retrying a disabled
-endpoint. This keeps shutdown joins deterministic without placing the
-supervisor in the data path.
-There is no data framing, proxy, acknowledgement, or polling loop between the
-worker and FunctionFS. The supervisor never handles CTAP, CCID, APDU, PIN, or
-key data.
+### Worker settings and storage
 
-The color profile declares the ST7789 SPI device and its exact data/command,
-reset, and backlight GPIO lines. The OLED profile declares the same SPI device
-with the data/command and reset lines required by the 128x64 SH1106. Both
-profiles declare joystick-center GPIO13 for touch and KEY3 GPIO16 for USB
-reconnect as separate active-low inputs with both-edge events. The
-supervisor opens those capabilities as root and sends their named handles in
-the initial `SCM_RIGHTS` resource record.
-The worker selects already-native frames from the profile's `--display` value:
-the original vertical 240x240 RGB565 YubiKey image for `st7789-spi`, or the
-complete horizontal 128x64 one-bit dithered image for `sh1106-spi`. No image
-conversion occurs on the Pi.
+Set worker arguments in the launch profile.
 
-The common `display_backends::indicator` scheduler drives a worker-supplied
-renderer through one logical LED bit. The YubiKey renderer maps that bit to the
-appropriate pair of complete color or monochrome frames; panel selection,
-artwork, logging, and display power remain worker concerns. Each CCID command
-increments a monotonic activity epoch and marks the single command slot active.
-The epoch makes a command that starts and finishes during a synchronous frame
-write visible. Commands coalesce into the current indication without extending
-its minimum on time or accumulating replay pulses. Command execution never
-waits for display rendering.
+| Option | Values | Default |
+| --- | --- | --- |
+| `--serial` | Decimal Management serial | `12345678` |
+| `--log-level` | `off`, `info`, `debug`, `trace` | `info` |
+| `--display` | `st7789-spi`, `sh1106-spi`, `sh1106-i2c` | `st7789-spi` |
+| `--persistence` | `batched`, `immediate` | `batched` (500 ms) |
 
-Activity interrupts a background pattern immediately and ensures at least 20 ms
-of off time before turning on. An already-dark LED waits only for any remaining
-time since its last off edge; if 20 ms has elapsed, it turns on immediately.
-A completed short command gets a 33.5 ms minimum on pulse.
-While work continues, the measured busy cadence remains 67 ms on and 33 ms off.
-Completion ends the activity indication as soon as its minimum on time is met,
-followed by an 8 ms off boundary before any touch-wait pattern resumes. Normal
-idle stays off. Rendering time counts toward each interval; a slower display
-limits the cadence without replaying missed transitions. The worker does not
-fabricate a USB-insertion flash: immediate CCID probing is ordinary application
-activity.
+**Use only test credentials.** Trace logs can contain PINs and key material.
+The worker stores unencrypted applet files in `/var/lib/virtual-yubikey`.
+Each serial has an exclusive lock. Invalid records stop startup, and writer
+failures stop the worker. Ejection and shutdown flush pending writes.
+Choose immediate mode to make every mutation durable before its reply.
+See [shared storage](docs/storage.md) for the forced writes in batched mode,
+schema compatibility and the limits of per-file atomicity.
 
-While any application is blocked waiting for physical presence, the same
-cut-outs blink until touch, cancellation, or failure ends the wait. Every
-application uses the measured YubiKey 5 NFC cadence: a 384 ms half-period, or
-approximately 1.30 blinks per second. FIDO, PIV, OpenPGP, and YubiHSM Auth use one
-protocol-neutral presence service. U2F keeps that cadence across its immediate
-button-state polls; the indication ends when a presence-authorized operation
-succeeds or one full cycle passes without polling. Command activity does not interrupt a presence indication.
-General FIDO HID report traffic does not drive the activity
-indication. USB suspend and worker shutdown clear the panel and turn off its
-backlight. Holding KEY3 turns the display off and
-publishes an empty personality, leaving the worker powered but absent from USB.
-Releasing KEY3 republishes the complete personality immediately, and the same
-worker restores the idle image when the new generation is bound. To the host
-and observer this is a spring-loaded eject and insertion without a process
-restart or an added reconnect delay.
-The shared worker loop drains KEY3 edges and samples the current level at
-startup, on activity and after quiescence. A release during teardown therefore
-restores USB without a second button press. SIGTERM and SIGINT remain effective
-while ejected. Each insertion powers the CCID card down, discards partial
-frames, command chains and pending replies, and clears transient applet and
-FIDO state. Persistent records survive. Suspend and resume keep the current
-generation.
-Display traffic never blocks a USB endpoint thread.
+### Buttons and display
 
-The supervisor creates `/var/lib/virtual-yubikey` for the worker. All device
-forms use the shared `virtual-yubikey-core::storage` loader and runtime. A serial
-`12345678` device has seven independent CBOR records:
-`fido-12345678.cbor`, `piv-12345678.cbor`, `hsmauth-12345678.cbor`,
-`security-domain-12345678.cbor`, `openpgp-12345678.cbor`,
-`management-12345678.cbor`, and `oath-12345678.cbor`.
-The directory location is chosen by the host; filenames and record contents are
-identical for embedded virtual YubiKeys and USB workers with the same serial.
+The SPI profiles use joystick center (GPIO13) for touch and KEY3 (GPIO16)
+for USB ejection. Hold KEY3 to detach, then release it to reinsert the
+device with fresh endpoints and cleared session state. KEY1 and KEY2 are
+unassigned. [CCID touch-eject](docs/management.md#ccid-touch-eject) controls
+only the card slot. Suspend and resume keep the same USB generation.
 
-Before reading or creating records, the core exclusively locks
-`yubikey-12345678.lock`. The lock covers all applets and remains held through
-the final writer shutdown. Missing files are initialized from factory state;
-invalid existing files fail startup and are never silently replaced. One shared
-writer batches dirty applets for up to 500 ms and atomically replaces only their
-mode-`0600` files, using [`durable-state`](https://github.com/qpernil/software-key-core/tree/main/crates/durable-state). USB ejection and
-shutdown flush pending writes. `--persistence immediate` synchronizes changes
-before responses are sent; FIDO signature counters, PIN changes/retries, reset,
-U2F wrapping-key creation, OATH mutations, and Management configuration writes force a flush
-in either mode.
-The worker checks writer health before processing HID and CCID requests and
-before returning replies, including read-only replies. A writer failure stops
-the worker. Runtime state locks are released before durability waits. Applet files are
-independent; a batch does not provide a transaction across multiple files.
+The `virtual-yubikey-sh1106-i2c.toml` profile drives a 128×64 SH1106 over
+`/dev/i2c-1` and supports the Pi 3B `virtual-display --display=sh1106`
+SDL target. Its GPIO5 supplies touch and GPIO26 controls reinsertion.
 
-Whole-device `state.cbor` files are not imported. Deployments moving embedded
-readers to this layout must explicitly clear their old virtual-device state.
-The files contain unencrypted private keys and applet credential state
-(OpenPGP retains salted PIN verifiers) and are not secure hardware storage.
-See [shared storage](docs/storage.md) for ownership and host integration.
+During a blocking touch prompt, the local `virtual-yubikey-touch` helper
+can send a single `T` byte to the mode-0600 Unix datagram socket
+`/run/virtual-yubikey/touch.sock`. The socket exists only for that wait.
+U2F samples the button level directly. See the
+[USB architecture guide](docs/usb-gadget-architecture.md) for display
+timing, input handling and lifecycle details.
 
-FIDO persistent state uses CBOR schema version 8, PIV version 4, YubiHSM Auth
-version 1, Security Domain version 3, and OpenPGP version 1. All device forms
-use those same per-applet records. HID and CCID FIDO routes share one
-authenticator state and identity. Supported older per-applet images are decoded
-by their applet codecs; legacy whole-device files are not imported by the shared
-storage loader. Unsupported or invalid records fail startup; resetting an
-applet to factory state is an explicit administrative action.
-FIDO versions 2–7 load with default authenticator configuration. Version 7
-preserves stored protection levels. Earlier credentials retain level 1 behavior.
-Older builds cannot load version 8 files.
+### USB request recovery
 
-On worker exit, the still-running supervisor unbinds and removes the old gadget,
-then starts a completely fresh worker incarnation with fresh descriptors. A
-service stop performs the same cleanup and ends the supervisor. A global
-exclusive lock prevents concurrent profiles from owning the Pi UDC. The
-supervisor keeps every replacement detached for at least 250 ms before rebind;
-initial service attachment has no artificial delay. The
-profile supplies the worker serial and log level; its direct options are:
+**FIDO HID.** A fragmented request expires after 500 ms without a valid
+continuation. Its channel receives `ERR_MSG_TIMEOUT` and other channels
+can proceed. Competing commands receive `ERR_CHANNEL_BUSY`. Stray
+continuations do not disturb the active transaction.
 
-```text
---serial DECIMAL       Management serial (default 12345678)
---log-level LEVEL      off, info, debug, or trace
---display BACKEND      st7789-spi (default), sh1106-spi, or sh1106-i2c
---persistence MODE     batched (default, 500 ms) or immediate
-```
+During a CBOR touch wait, HID sends `KEEPALIVE(UP_NEEDED)` every 100 ms.
+Long-running computations use `KEEPALIVE(PROCESSING)`. An active-channel
+`CANCEL` ends a cancellable request with `KEEPALIVE_CANCEL` on the original
+CBOR command. The worker never replies to `CANCEL` itself. An active-channel
+`INIT` discards partial input or interrupts a pending wait or staged
+computation and returns the synchronization reply. ClientPIN operates on
+live state so cancellation cannot undo a retry or PIN change.
+See [CTAP HID arbitration](https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-20210615.html#usb-hid).
 
-Trace logging includes complete protocol payloads and may expose PINs or
-cryptographic material as the emulator grows.
+**CCID.** Separate threads handle bulk OUT, bulk IN and slot notifications.
+While an APDU runs, the worker sends time extensions every 500 ms using
+the original slot and sequence. To cancel, send the class control `ABORT`
+and bulk `PC_to_RDR_Abort` (`72`) with the same slot and abort sequence.
+The abort sequence can differ from the command sequence. The worker
+interrupts touch waits and reports `CMD_ABORTED` (`FF`) for the interrupted
+command and intervening requests. The matching pair clears unfinished
+chains and replies and returns successful `RDR_to_PC_SlotStatus`.
+Wait for that reply before issuing another command.
 
-FIDO HID `authenticatorReset`, `authenticatorSelection`, `authenticatorMakeCredential`, and
-`authenticatorGetAssertion` wait for an explicit touch. Pressing the display
-HAT joystick straight down supplies that touch; directional movement does
-nothing. While waiting, the worker sends CTAPHID `KEEPALIVE(UP_NEEDED)` reports and accepts a
-browser-issued CTAPHID `CANCEL`. Cancellation returns
-`CTAP2_ERR_KEEPALIVE_CANCEL` without changing credential state. The worker
-exposes a mode-`0600` Unix datagram socket at
-`/run/virtual-yubikey/touch.sock` only for the lifetime of that wait.
-The separate `virtual-yubikey-touch` tool sends the one-byte user-presence event:
-
-```sh
-virtual-yubikey-touch
-```
-
-The checked-in `virtual-yubikey-sh1106-i2c.toml` profile drives the same
-monochrome image over `/dev/i2c-1`. It is intended for an I2C-native SH1106 or
-the Pi 3B `virtual-display --display=sh1106` SDL target. In that profile the
-SDL target's GPIO5 output supplies touch and GPIO26 controls USB
-eject/reinsertion; the direct SPI profiles retain the display-HAT GPIOs.
-
-PIV private-key operations honor the key policy stored at generation or import:
-`Never` proceeds immediately, `Always` requires a fresh touch, and `Cached`
-reuses a PIV touch for 15 seconds across all PIV key slots. When policy TLVs are
-omitted, touch defaults to `Never`; PIN defaults to `Always` for 9C, `Never` for
-9E, and `Once` for the other private-key slots. An explicit zero-valued PIN or
-touch policy is invalid rather than another encoding of omission. PIN `Once` remains
-verified for the card session with no timer; `VERIFY FF/80` clears that PIN
-state without clearing management-key authentication. Successful PIN verification
-also arms one `Always` authorization. Non-key APDUs preserve it, while the next
-successful private-key operation in any slot consumes it without clearing the
-ordinary `Once` state, matching YubiKey 5.7.4 behavior.
-
-PIV PIN and management-key authentication are connection-scoped. Reselecting
-the PIV AID keeps that authentication, while selecting another applet or
-beginning SCP03 or SCP11 channel establishment clears it. Secure-channel setup
-does not change the selected AID.
-
-Starting management-key `GENERAL AUTHENTICATE` creates a pending challenge.
-Only a following `GENERAL AUTHENTICATE` for key reference `9B` can continue
-that exchange. Any other APDU clears both the pending challenge and existing
-management-key authentication before it is processed. A wrong or malformed
-continuation to `9B` also consumes the challenge and clears management-key
-authentication. The interrupting APDU is then handled normally. A caller that
-needs to relinquish management authorization can therefore start an exchange,
-discard the card response, and send nothing further. Without that response it
-cannot construct a valid continuation; its next ordinary APDU performs the
-cancellation before normal command processing.
-
-The management-key touch policy is likewise stored, reported by metadata,
-persisted, and enforced when management authentication begins, but it supports
-only `Never` (`0xff`) and `Always` (`0xfe`); the candidate `Cached` encoding
-`0xfd` is rejected. A successful management authentication continues to
-authorize administrative commands for the connection. The touch cache uses
-monotonic time and is scoped to the PIV applet's local presence client, so a
-FIDO or YubiHSM Auth touch cannot authorize a PIV operation. PIV waits use
-ordinary CCID time-extension frames while the shared physical-presence service
-waits for the same joystick or helper.
-
-Holding display-HAT KEY3 requests a physical-style USB ejection. The worker
-sends an empty `Configure` record and remains ejected until release; it then
-sends its complete personality in a second `Configure`. It neither signals nor
-restarts the supervisor. KEY1 and KEY2 are intentionally unassigned.
-
-The GPIO thread drains edge events continuously but sends only a newly observed
-press into the socket for the currently active wait, independent of which
-applet requested it. The helper fails when no
-operation is waiting. A press while idle, a button held before a request, switch
-bounce after completion, and unread datagrams from a completed wait therefore
-cannot approve a later request. Browser or operating-system UI remains
-responsible for PIN entry and cancellation; the IPC event represents only the
-physical touch. The `/run`
-directory is volatile and is also removed during clean service shutdown. IPC
-payloads start with a one-byte command (`T` is touch); unknown commands are
-ignored so future simulated fingerprint commands and their payloads can extend
-the protocol without replacing the socket transport.
-
-CTAP2 operations other than ClientPIN run against a staged clone of the logical authenticator.
-If processing lasts 100 ms, the HID endpoint starts emitting
-`KEEPALIVE(PROCESSING)` every 100 ms until it can return the final CBOR response.
-An active-channel `CANCEL` receives no response of its own; it makes the original
-CBOR request return `CTAP2_ERR_KEEPALIVE_CANCEL`, and the staged state is
-discarded. Touch waits subscribe immediately and emit `KEEPALIVE(UP_NEEDED)`
-every 100 ms. After touch, the status changes to `PROCESSING` if computation
-continues. These status values, response ownership, and cancellation semantics
-follow the CTAPHID transport specification.
-
-CCID operations use the separate CCID time-extension mechanism. Every routed
-APDU, including PIV, OpenPGP, YubiHSM Auth, Security Domain and FIDO2 operations,
-runs on a scoped command thread; if it is still calculating after 500 ms, the CCID
-endpoint thread emits `RDR_to_PC_DataBlock` time-extension frames every 500 ms
-with the original slot and sequence number until it can send the final response.
-One worker-wide clock schedules both transports but never writes a USB endpoint
-itself. A transport subscribes only for the lifetime of a pending operation,
-with its first deadline measured from that operation's start. HID and CCID keep
-independent endpoint-owner threads, framing, cancellation rules, and connection
-state.
-
-Transport behavior is checked against the
-[FIDO CTAP specification](https://fidoalliance.org/specs/fido-v2.3-ps-20260226/fido-client-to-authenticator-protocol-v2.3-ps-20260226.html)
-and the
-[USB CCID specification](https://www.usb.org/sites/default/files/DWG_Smart-Card_CCID_Rev110.pdf).
-The PIV data model and APDUs follow the current final
-[NIST SP 800-73-5 Part 1](https://csrc.nist.gov/pubs/sp/800/73/pt1/5/final)
-and
-[Part 2](https://csrc.nist.gov/pubs/sp/800/73/pt2/5/final).
-PIV algorithms follow the current final
-[NIST SP 800-78-5](https://csrc.nist.gov/pubs/sp/800/78/5/final): AES-128,
-AES-192, and AES-256 are standard PIV Card Application Administration Key
-algorithms, while 3TDEA is deprecated and permitted only through December 31,
-2030. YubiKey-specific extensions are matched to the
-[Yubico PIV command reference](https://docs.yubico.com/yesdk/users-manual/application-piv/commands.html).
-YubiHSM Auth APDUs follow the
-[Yubico YubiHSM Auth command reference](https://docs.yubico.com/yesdk/users-manual/application-yubihsm-auth/commands/yubihsm-auth-commands.html).
+An applet calculation already underway can finish before the worker
+acknowledges the abort. Cancellation suppresses its response payload and
+preserves completed mutations. The selected applet stays active. If the bulk abort arrives first, the
+worker allows 250 ms for its matching control request.
+See [USB CCID 1.1, sections 5.3.1 and 6.1.13](https://www.usb.org/sites/default/files/DWG_Smart-Card_CCID_Rev110.pdf).
 
 ## Install as a service
 
@@ -863,6 +703,3 @@ in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#standards-and-compatibility-n
 
 This project is licensed under either the [MIT License](LICENSE-MIT) or the
 [Apache License 2.0](LICENSE-APACHE), at your option.
-
-Virtual PIV supports the [RFC 10073 composite ML-DSA/ECDSA extension](docs/piv-conformance.md#private-post-quantum-piv-extension),
-including combined key lifecycle, signing, persistence and generated-key attestation.

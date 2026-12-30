@@ -38,6 +38,12 @@ The loader does not import whole-device `state.cbor` files. Deployments replacin
 that layout explicitly clear old virtual YubiKey state; there is no migration
 or automatic destructive recovery.
 
+The current FIDO schema is version 8. Versions 2–7 load with default
+authenticator configuration. Version 7 retains stored credential protection
+levels and earlier versions use level 1. Builds limited to version 7 cannot
+read version 8 files. PIV uses version 4, Security Domain version 3,
+Management version 2, and OpenPGP, OATH and YubiHSM Auth version 1.
+
 ## Runtime and locking
 
 `DeviceStorage::open` acquires the serial's exclusive lock before reading any
@@ -76,6 +82,11 @@ unencrypted virtual private keys and applet credential state; directory access
 must be restricted to the device owner. Files do not supply hardware protection.
 
 ## Verification
+
+The [worker process suite](../README.md#worker-process-tests-on-macos-and-linux)
+runs with both default batching and immediate persistence. It checks OpenPGP
+data on disk after ejection and reads it through CCID after restart. In
+immediate mode it also checks the file before ejection.
 
 Regression tests reopen identical files through whole-device and split FIDO/CCID
 runtimes, preserve OpenPGP keys and retry state across embedded restarts, verify

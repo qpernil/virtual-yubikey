@@ -59,7 +59,7 @@ flowchart TB
         Profile["Root-owned TOML profile"]
         Supervisor["usb-gadget-supervisor (root)"]
         Worker["virtual-yubikey-worker (unprivileged)"]
-        Core["Virtual YubiKey core<br/>Management, FIDO2, PIV<br/>OpenPGP, YubiHSM Auth, Issuer SD"]
+        Core["Virtual YubiKey core<br/>Management, FIDO2, PIV, OATH<br/>OpenPGP, YubiHSM Auth, Issuer SD"]
         State["Persistent state: /var/lib/virtual-yubikey"]
 
         Systemd -. "starts and restarts" .-> Supervisor
@@ -87,7 +87,7 @@ flowchart TB
 | FunctionFS | Exposes one userspace composite function containing FIDO HID and CCID endpoints. |
 | `usb-gadget-supervisor` | Validates the worker personality, owns ep0/ConfigFS/lifecycle, transfers data endpoints, binds the UDC, and cleans up. |
 | `virtual-yubikey-worker` | Publishes its USB personality, answers forwarded setup requests, and implements FIDO and CCID over received endpoint files. |
-| `virtual-yubikey-core` | Implements Management, FIDO2, PIV, OpenPGP, YubiHSM Auth, Issuer Security Domain, shared SCP03/SCP11 secure messaging, and persistent logical state. |
+| `virtual-yubikey-core` | Implements Management, FIDO2, PIV, OpenPGP, OATH, YubiHSM Auth, Issuer Security Domain, shared SCP03/SCP11 secure messaging, and persistent logical state. |
 
 ## UDC, ConfigFS, and FunctionFS
 
@@ -187,7 +187,7 @@ Initially that mount provides `ep0`. At startup the worker constructs a typed
 `UsbPersonality` containing device, configuration, HID, CCID, endpoint, and
 string descriptors and serializes it as CBOR over the control channel. The
 supervisor validates and logs the personality, writes the corresponding
-FunctionFS descriptor tables to `ep0`, and opens the generated endpoints:
+FunctionFS descriptor tables to `ep0`, and opens the generated endpoints. The default composite layout uses the following files.
 
 ```text
 /dev/ffs-virtual-yubikey/
@@ -423,11 +423,17 @@ command execution, and mutation recording. If one transport already owns a FIDO
 operation, a request arriving through the other receives the CTAP2 channel-busy
 status or U2F `6985`. U2F uses HID `MSG` and has no separate interface or AID;
 see [U2F](u2f.md). Independent USB protocol enablement and the shared
-configuration lock use [Management](management.md); configuration writes retain
-the published interface descriptors. A single touch therefore cannot authorize concurrent HID and CCID
-operations, and PIN counters, operation tokens, and resident credentials have
-one serialization order. CCID uses ordinary time-extension frames while its
-FIDO operation or touch wait is pending.
+configuration lock use [Management](management.md). A Management reboot
+replaces the published descriptors after the reply. Without a reboot,
+the layout stays in place until the next attachment.
+
+A single touch cannot authorize concurrent HID and CCID operations.
+CCID uses ordinary time extensions while a FIDO operation or touch wait
+is pending. The control thread can signal an abort without acquiring the
+card lock. The bulk OUT thread processes the matching abort command and
+queues its acknowledgement behind the interrupted command on bulk IN.
+See [USB request recovery](../README.md#usb-request-recovery) for CCID
+sequencing and HID channel arbitration.
 
 The shared APDU router accepts one deliberate command-chaining compatibility
 exception. ISO 7816 command chaining normally omits `Le` from intermediate
@@ -462,8 +468,8 @@ General FIDO HID traffic does not drive this application-activity indicator.
 A scoped physical-presence override blinks for as long as an application is
 blocked waiting for touch. It uses the measured YubiKey 5 NFC cadence for every
 application: a 384 ms half-period, approximately 1.30 blinks per second. PIV,
-FIDO, OpenPGP and YubiHSM Auth use the same protocol-neutral presence service;
-the scheduler does not need to know which protocol requested presence. Command
+FIDO, OATH, OpenPGP and YubiHSM Auth use the same protocol-neutral presence service.
+The scheduler does not need to know which protocol requested presence. Command
 activity is suppressed while a presence indication is active. U2F samples the
 joystick level once per eligible call and returns promptly. Its attention guard
 survives retries without resetting phase; a worker timer drops it one complete
@@ -642,14 +648,14 @@ flowchart TB
     HSM["virtual-yubihsm worker"]
 
     Profile --> Supervisor
-    Supervisor -->|"FIDO HID + CCID"| YK
+    Supervisor -->|"FIDO HID, CCID or both"| YK
     Supervisor -->|"vendor/WebUSB + optional debug/U2F"| TR
     Supervisor -->|"vendor-specific bulk"| HSM
 ```
 
 | Virtual appliance | Host-facing applications | USB interfaces | Pi endpoint implementation | Device-specific worker responsibility |
 | --- | --- | --- | --- | --- |
-| Virtual YubiKey | Browser/WebAuthn, `ykman`, `yubico-piv-tool`, GnuPG, `pkcs11rs` | FIDO HID plus CCID | FunctionFS | USB personality, CTAPHID, CCID, Management, FIDO2, PIV, OpenPGP, YubiHSM Auth, Issuer SD, shared SCP03/SCP11 secure messaging, keys, state, and local activity display |
+| Virtual YubiKey | Browser/WebAuthn, `ykman`, `yubico-piv-tool`, GnuPG, `pkcs11rs` | FIDO HID, CCID or both | FunctionFS | USB personality, CTAPHID, CCID, Management, FIDO2, PIV, OpenPGP, OATH, YubiHSM Auth, Issuer SD, shared SCP03/SCP11 secure messaging, keys, state, and local activity display |
 | Virtual Trezor | Trezor Suite, `trezorctl`, Trezor Connect | Main vendor/WebUSB, optional debug and U2F HID | Primarily FunctionFS; profile-selected HID where appropriate | Trezor framing, legacy firmware, OLED framebuffer, buttons, wallet state |
 | Virtual YubiHSM | `yubihsm-shell`, PKCS #11 module, SDKs | Vendor-specific bulk OUT/IN | FunctionFS | YubiHSM sessions, commands, objects, capabilities, audit and state |
 
