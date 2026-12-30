@@ -119,6 +119,10 @@ still requires Linux; kernel, GPIO/display, browser, and host-driver qualificati
 remain separate. Embedded integrations keep using the transport-independent
 core directly. The harness adds no requirement to that API.
 
+The [native USB emulation proposal](https://github.com/qpernil/usb-gadget-supervisor/blob/main/docs/macos-usb-supervisor.md)
+describes how an unmodified Yubico Authenticator could discover Virtual YubiKey
+on the same Mac. The process harness does not expose a USB device to macOS.
+
 ## Source layout
 
 | Module | Responsibility |
