@@ -1807,7 +1807,16 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
         return Ok(vec![CTAP2_ERR_CREDENTIAL_EXCLUDED]);
     }
     let discoverable = request.resident_key || request.preview_requested;
+    let Some(user_id) = request.user_id else {
+        return Ok(vec![CTAP2_ERR_MISSING_PARAMETER]);
+    };
+    // CTAP 2.1 MakeCredential. A new discoverable credential for an existing
+    // account reuses its slot, even when all slots are occupied.
+    let same_account = |credential: &ResidentCredential| {
+        credential.discoverable && credential.rp_id == rp_id && credential.user_id == user_id
+    };
     if discoverable
+        && !state.credentials.iter().any(same_account)
         && state
             .credentials
             .iter()
@@ -1918,10 +1927,17 @@ fn authenticator_make_credential(state: &mut FidoState, payload: &[u8]) -> Resul
             .u8(7)?
             .bytes(&attestation)?;
     }
+    // Wait until all fallible work succeeds. Older images can contain
+    // multiple discoverable registrations for this account.
+    if discoverable {
+        state
+            .credentials
+            .retain(|credential| !same_account(credential));
+    }
     state.credentials.push(ResidentCredential {
         rp_id,
         rp_name: request.rp_name.unwrap_or_default(),
-        user_id: request.user_id.unwrap_or_default(),
+        user_id,
         user_name: request.user_name.unwrap_or_default(),
         user_display_name: request.user_display_name.unwrap_or_default(),
         credential_id,
@@ -3531,6 +3547,83 @@ mod tests {
         assert_eq!(
             create_standard_credential(&mut full, "full.example", 0)[0],
             CTAP2_ERR_KEY_STORE_FULL
+        );
+        full.credentials[0].user_id = vec![3; 16];
+        assert_eq!(
+            create_standard_credential(&mut full, "capacity.example", 3)[0],
+            CTAP2_OK
+        );
+        assert_eq!(full.credentials.len(), MAX_RESIDENT_CREDENTIALS);
+        assert!(!full.credentials.iter().any(|c| c.credential_id == [0; 32]));
+    }
+
+    #[test]
+    fn discoverable_replacement_is_scoped_atomic_and_persistent() {
+        let id = *b"virtual-test-id!";
+        let mut state = FidoState::new(id, FidoConfiguration::default());
+        let rp = "one.example";
+        for (domain, marker) in [(rp, 1), (rp, 2), ("two.example", 1), (rp, 1)] {
+            assert_eq!(
+                create_standard_credential(&mut state, domain, marker)[0],
+                CTAP2_OK
+            );
+        }
+        assert_eq!(state.credentials.len(), 3);
+        // Keep an independent non-discoverable credential for the same user.
+        state.credentials[2].discoverable = false;
+        let retained: Vec<_> = state
+            .credentials
+            .iter()
+            .map(|c| c.credential_id.clone())
+            .collect();
+        assert_eq!(create_standard_credential(&mut state, rp, 1)[0], CTAP2_OK);
+        let old = state.credentials.last().unwrap().credential_id.clone();
+        let excluded = registration_request(rp, 1, &[-7], Some(&old), None);
+        assert_eq!(
+            exchange_with_vector_authorization(&mut state, &excluded),
+            [CTAP2_ERR_CREDENTIAL_EXCLUDED]
+        );
+        assert_eq!(state.credentials.last().unwrap().credential_id, old);
+
+        // Simulate a duplicate in a pre-existing image.
+        let mut duplicate = state.credentials.last().unwrap().clone();
+        duplicate.credential_id = vec![8; 32];
+        state.credentials.push(duplicate);
+        assert_eq!(create_standard_credential(&mut state, rp, 1)[0], CTAP2_OK);
+        let mut restored = FidoState::decode_persistent(
+            &state.encode_persistent().unwrap(),
+            id,
+            FidoConfiguration::default(),
+        )
+        .unwrap();
+        assert_eq!(restored.credentials.len(), 4);
+        for (credential, expected) in restored.credentials.iter().zip(retained) {
+            assert_eq!(credential.credential_id, expected);
+        }
+        assert_ne!(restored.credentials[3].credential_id, old);
+        assert_eq!(restored.credentials[3].user_id, [1; 16]);
+        let mut params = Vec::new();
+        Encoder::new(&mut params)
+            .map(1)
+            .unwrap()
+            .u8(1)
+            .unwrap()
+            .bytes(&sha256(rp.as_bytes()))
+            .unwrap();
+        assert_eq!(
+            exchange_with_vector_authorization(
+                &mut restored,
+                &management_request(4, Some(&params))
+            ),
+            credential_management_credential_response(&restored.credentials[0], Some(2)).unwrap()
+        );
+        assert_eq!(
+            exchange_with_vector_authorization(&mut restored, &management_request(5, None)),
+            credential_management_credential_response(&restored.credentials[3], None).unwrap()
+        );
+        assert_eq!(
+            exchange_with_vector_authorization(&mut restored, &management_request(5, None)),
+            [CTAP2_ERR_NO_CREDENTIALS]
         );
     }
 
