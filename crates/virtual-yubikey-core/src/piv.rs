@@ -4742,24 +4742,51 @@ mod tests {
         device.piv = piv;
         device.selected = Some(crate::Applet::Piv);
 
+        // Each ATTEST generates a new serial number whose DER length can vary.
+        // Verify each response against the same slot and issuer instead.
+        let subject_key = device.piv.keys[&0x9d].subject_public_key_info().unwrap();
+        let issuer_key = device.piv.keys[&SLOT_ATTESTATION]
+            .signing_key()
+            .unwrap()
+            .public_key();
+        let verify_attestation = |der: &[u8]| {
+            assert!(der.len() > 3_072);
+            let certificate = x509_cert::Certificate::from_der(der).unwrap();
+            assert_eq!(
+                certificate.tbs_certificate().subject_public_key_info(),
+                &subject_key
+            );
+            verify_certificate_signature(
+                &certificate,
+                &issuer_key,
+                SignatureScheme::MlDsa(MlDsaParameterSet::MlDsa87),
+                None,
+            );
+        };
+
         let complete = device.transmit(&[0, INS_ATTEST, 0x9d, 0, 0, 0, 0]);
-        assert!(complete.len() > 3_072);
         assert_eq!(&complete[complete.len() - 2..], &[0x90, 0x00]);
-        x509_cert::Certificate::from_der(&complete[..complete.len() - 2]).unwrap();
+        verify_attestation(&complete[..complete.len() - 2]);
 
         let mut reassembled = Vec::new();
         let mut chunk = device.transmit(&[0, INS_ATTEST, 0x9d, 0, 0]);
         loop {
+            assert!((3..=258).contains(&chunk.len()));
             let status = &chunk[chunk.len() - 2..];
             reassembled.extend_from_slice(&chunk[..chunk.len() - 2]);
             if status == [0x90, 0x00] {
                 break;
             }
+            assert_eq!(chunk.len(), 256 + 2);
             assert_eq!(status[0], 0x61);
-            chunk = device.transmit(&[0, crate::INS_GET_RESPONSE, 0, 0, 0]);
+            let le = status[1];
+            chunk = device.transmit(&[0, crate::INS_GET_RESPONSE, 0, 0, le]);
+            if le != 0 {
+                assert_eq!(chunk.len(), usize::from(le) + 2);
+                assert!(chunk.ends_with(&[0x90, 0x00]));
+            }
         }
-        x509_cert::Certificate::from_der(&reassembled).unwrap();
-        assert_eq!(reassembled.len() + 2, complete.len());
+        verify_attestation(&reassembled);
     }
 
     #[test]
