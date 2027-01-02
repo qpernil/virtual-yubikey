@@ -8,6 +8,10 @@ all its supported applications enabled. Both masks are configurable over
 USB. Only the USB mask controls live connections. The NFC fields model
 configuration for host tools without providing a contactless transport.
 
+CTAP2 GetInfo reports the same firmware as Management over HID and CCID.
+The unsigned `firmwareVersion` field (`0x0E`) packs the major, minor and
+patch bytes in that order. Firmware 5.8.0 gives `0x050800` (329728).
+
 U2F (`0002`) and FIDO2/CTAP2 (`0200`) are independently configurable. The
 transport-neutral profile also has separate `u2f` and `fido2` installation flags.
 Either protocol keeps the shared FIDO AID selectable; disabling both rejects

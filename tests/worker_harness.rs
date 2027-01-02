@@ -183,6 +183,11 @@ fn real_worker_routes_hid_ccid_control_and_bus_lifecycle() {
     assert_eq!(version, b"U2F_V2\x90\x00");
     let info = hid(&worker, channel, 0x10, &[4]);
     assert_eq!(info[0], 0); // CTAP GetInfo.
+    // CBOR key 0x0e and unsigned firmwareVersion 0x050800.
+    assert!(
+        info.windows(6)
+            .any(|bytes| bytes == [0x0e, 0x1a, 0, 5, 8, 0])
+    );
     let atr = ccid(&worker, 0x62, 1, &[]);
     assert_eq!(atr[0], 0x80);
     assert_eq!(atr[10], 0x3b);

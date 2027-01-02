@@ -54,6 +54,47 @@ fn versions(response: &[u8]) -> Vec<String> {
     }
     panic!("missing versions")
 }
+
+#[test]
+fn get_info_firmware_matches_management_on_card_and_shared_authenticator() {
+    fn firmware(response: &[u8]) -> u32 {
+        assert_eq!(response[0], 0);
+        let mut decoder = minicbor::Decoder::new(&response[1..]);
+        let mut version = None;
+        for _ in 0..decoder.map().unwrap().unwrap() {
+            if decoder.u8().unwrap() == 0x0e {
+                version = Some(decoder.u32().unwrap());
+            } else {
+                decoder.skip().unwrap();
+            }
+        }
+        assert_eq!(decoder.position(), response.len() - 1);
+        version.expect("missing firmwareVersion")
+    }
+
+    // Vary the version bytes and GetInfo map shape independently of hardware support.
+    for (version, configurable, expected) in
+        [([5, 8, 0], true, 0x050800), ([5, 7, 4], false, 0x050704)]
+    {
+        let mut profile = DeviceProfile::yubikey_5_8_ccid(42);
+        profile.firmware = version;
+        let config =
+            FidoConfiguration::default().with_permissioned_pin_uv_auth_tokens(configurable);
+        let mut device = VirtualYubiKey::with_fido_configuration(profile, config);
+        let info = device.management().read_config(0).unwrap();
+        assert_eq!(field(&info, 5), Some(version.as_slice()));
+
+        select(&mut device, &FIDO2_AID);
+        let response = device.transmit(&[0x80, 0x10, 0x80, 0, 0, 0, 1, 4, 0, 0]);
+        assert_eq!(
+            firmware(response.strip_suffix(&[0x90, 0]).unwrap()),
+            expected
+        );
+        let (_, mut fido) = device.separate_fido();
+        assert_eq!(firmware(&fido.exchange(&[4])), expected);
+    }
+}
+
 #[test]
 fn four_protocol_combinations_gate_live_ccid_and_core_without_changing_support() {
     let mut device = VirtualYubiKey::new(DeviceProfile::yubikey_5_8_ccid(42));

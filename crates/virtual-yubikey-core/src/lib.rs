@@ -405,10 +405,12 @@ impl Default for FidoConfiguration {
 }
 
 impl DeviceProfile {
+    const FIRMWARE_5_8: [u8; 3] = [5, 8, 0];
+
     pub const fn yubikey_5_8_ccid(serial: u32) -> Self {
         Self {
             serial,
-            firmware: [5, 8, 0],
+            firmware: Self::FIRMWARE_5_8,
             form_factor: 0x01,
             applets: AppletConfiguration::yubikey_5_8_preview_sign(),
         }
@@ -450,6 +452,11 @@ pub struct FidoAuthenticator {
 }
 
 impl FidoAuthenticator {
+    fn attach_management(&mut self, management: &Management) {
+        self.state.firmware = management.firmware();
+        self.management = Some(management.clone());
+    }
+
     pub fn new() -> Self {
         Self::for_serial(12_345_678)
     }
@@ -938,7 +945,7 @@ impl VirtualYubiKey {
         security_domain: security_domain::SecurityDomain,
     ) -> Self {
         let management = Management::new(profile.clone());
-        fido.management = Some(management.clone());
+        fido.attach_management(&management);
         Self {
             openpgp: openpgp::OpenPgp::new(profile.serial, profile.firmware),
             oath: oath::OathApplet::new(profile.serial, profile.firmware),
@@ -969,7 +976,7 @@ impl VirtualYubiKey {
         encoded: &[u8],
     ) -> Result<(), &'static str> {
         self.management = Management::from_persistent_state(self.profile.clone(), encoded)?;
-        self.fido.management = Some(self.management.clone());
+        self.fido.attach_management(&self.management);
         Ok(())
     }
     /// Consume the transient reboot request from this card's Management APDU.

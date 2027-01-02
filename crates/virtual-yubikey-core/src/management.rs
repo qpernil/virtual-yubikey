@@ -108,6 +108,9 @@ impl Management {
     pub(crate) fn revision(&self) -> Result<u64, u16> {
         Ok(self.lock()?.revision)
     }
+    pub(super) fn firmware(&self) -> [u8; 3] {
+        self.profile.firmware
+    }
     pub fn usb_supported_capabilities(&self) -> u16 {
         self.profile.usb_supported_capabilities()
     }

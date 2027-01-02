@@ -76,6 +76,7 @@ impl From<()> for Error {
 #[derive(Clone)]
 pub(crate) struct FidoState {
     device_identifier: [u8; 16],
+    pub(super) firmware: [u8; 3],
     attestation: Option<crate::fido_attestation::Identity>,
     u2f_wrapping_key: Option<Zeroizing<Vec<u8>>>,
     u2f_counter: u32,
@@ -258,6 +259,7 @@ impl FidoState {
         getrandom::fill(&mut persistent_token).expect("FIDO requires operating-system randomness");
         Self {
             device_identifier,
+            firmware: crate::DeviceProfile::FIRMWARE_5_8,
             attestation: None,
             u2f_wrapping_key: None,
             u2f_counter: 0,
@@ -2106,7 +2108,7 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
     let configurable = state.permissioned_pin_uv_auth_tokens;
     let u2f = state.u2f_enabled && !state.policy.always_uv;
     encoder
-        .map(if configurable { 12 } else { 10 })?
+        .map(if configurable { 13 } else { 11 })?
         .u8(1)?
         .array(if u2f { 3 } else { 2 })?;
     if u2f {
@@ -2175,6 +2177,10 @@ fn authenticator_get_info(state: &FidoState) -> Result<Vec<u8>, Error> {
         encoder.u8(12)?.bool(state.policy.force_change)?;
     }
     encoder.u8(13)?.u8(state.policy.min_pin)?;
+    let [major, minor, patch] = state.firmware;
+    encoder
+        .u8(14)?
+        .u32(u32::from_be_bytes([0, major, minor, patch]))?;
     if configurable {
         encoder.u8(16)?.u8(config::MAX_RP_IDS)?;
     }

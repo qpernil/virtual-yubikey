@@ -93,7 +93,7 @@ impl VirtualYubiKey {
     /// CCID must route FIDO requests to it rather than to the placeholder.
     pub fn separate_fido(mut self) -> (Self, FidoAuthenticator) {
         let mut placeholder = FidoAuthenticator::for_serial(self.profile.serial);
-        placeholder.management = Some(self.management.clone());
+        placeholder.attach_management(&self.management);
         let fido = std::mem::replace(&mut self.fido, placeholder);
         (self, fido)
     }
