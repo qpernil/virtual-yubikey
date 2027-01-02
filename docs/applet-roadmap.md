@@ -47,6 +47,26 @@ The active priorities are:
 HID support is added when an applet or real client requires it. CCID remains the
 primary transport for PIV, OATH, YubiHSM Auth, Issuer SD, and OpenPGP.
 
+## Future extension — Yubico OTP
+
+[Issue #12](https://github.com/qpernil/virtual-yubikey/issues/12) requests
+access to the two OTP slots through PC/SC. Keep the slots separate from the
+[OATH credential store](oath.md). Share slot configuration, access codes,
+counters and touch policy across transports in the logical device.
+
+Start with the smart card commands used by YubiKit's `YubiOtpSession`.
+Compare SELECT, status, serial number, slot programming, updates, swaps,
+deletion and HMAC-SHA1 challenge-response with a test YubiKey. Check failed
+access codes, cancellation, the [Management timeout](management.md) and
+persistence across restart. Verify which commands work over USB CCID with
+the OTP keyboard interface disabled before deciding how to advertise OTP
+in Management and USB descriptors.
+
+Qualify NDEF configuration separately from reading a record over NFC.
+For USB HID, distinguish programming and challenge-response reports from
+keyboard output. Test short and long touches, Yubico OTP, HOTP and static
+passwords with a controlled input sink before enabling keyboard output.
+
 ## Future extension — virtual NFC reader over PC/SC
 
 Offer a mode in which the host sees a contactless PC/SC reader with the
